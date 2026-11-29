@@ -117,11 +117,16 @@ impl Session {
     }
 
     /// Return the URL used to create the session.
-    pub fn url(&self) -> &Url {
-        self.0.url()
+    ///
+    /// Always `Some` on this platform; the browser API has no raw QUIC session.
+    /// Matches the native signature so callers compile on both targets.
+    pub fn url(&self) -> Option<&Url> {
+        Some(self.0.url())
     }
 
     /// Return the application protocol used to create the session.
+    ///
+    /// This is the negotiated subprotocol, or `None` when none was negotiated.
     pub fn protocol(&self) -> Option<&str> {
         self.0.protocol()
     }
@@ -161,7 +166,7 @@ impl SendStream {
 
     /// Send a QUIC reset code.
     pub fn reset(&mut self, code: u32) {
-        self.0.reset(&code.to_string())
+        self.0.reset(code)
     }
 
     /// Mark the stream as finished.
@@ -173,7 +178,7 @@ impl SendStream {
     }
 
     /// Block until the stream has been closed and return the error code, if any.
-    pub async fn closed(&mut self) -> Result<Option<u8>, Error> {
+    pub async fn closed(&mut self) -> Result<Option<u32>, Error> {
         self.0.closed().await
     }
 }
@@ -200,11 +205,11 @@ impl RecvStream {
 
     /// Send a `STOP_SENDING` QUIC code.
     pub fn stop(&mut self, code: u32) {
-        self.0.stop(&code.to_string())
+        self.0.stop(code)
     }
 
     /// Block until the stream has been closed and return the error code, if any.
-    pub async fn closed(&mut self) -> Result<Option<u8>, Error> {
+    pub async fn closed(&mut self) -> Result<Option<u32>, Error> {
         self.0.closed().await
     }
 }

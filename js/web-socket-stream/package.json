@@ -1,7 +1,7 @@
 {
 	"name": "@moq/web-socket-stream",
 	"author": "Luke Curley <kixelated@gmail.com>",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "A WebSocketStream polyfill: a plain WebSocket wrapped as { readable, writable } streams with backpressure",
 	"type": "module",
 	"license": "(MIT OR Apache-2.0)",
@@ -24,10 +24,10 @@
 	},
 	"devDependencies": {
 		"@types/bun": "^1.3.14",
-		"@types/node": "^26.1.0",
+		"@types/node": "^26.2.0",
 		"rimraf": "^6.1.3",
-		"tsx": "^4.23.0",
-		"typescript": "7.0.1-rc"
+		"tsx": "^4.23.12",
+		"typescript": "7.0.2"
 	},
 	"keywords": [
 		"websocketstream",

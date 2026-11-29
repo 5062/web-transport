@@ -1,3 +1,4 @@
+pub mod poll;
 mod util;
 
 use std::future::Future;
@@ -159,7 +160,11 @@ pub trait Session: Clone + MaybeSend + MaybeSync + 'static {
     /// The maximum size of a datagram that can be sent.
     fn max_datagram_size(&self) -> usize;
 
-    /// Return the negotiated WebTransport subprotocol, if any.
+    /// Return the application protocol negotiated for this session, if any.
+    ///
+    /// For WebTransport over HTTP/3 this is the selected WebTransport subprotocol;
+    /// for raw QUIC it is the negotiated ALPN. Returns `None` if neither was
+    /// negotiated or the ALPN is not valid UTF-8.
     fn protocol(&self) -> Option<&str> {
         None
     }
@@ -228,7 +233,10 @@ pub trait SendStream: MaybeSend {
         async move {
             // Just so the arg isn't mut
             let mut c = chunk;
-            self.write_buf(&mut c).await?;
+            // `write_all_buf`, not `write_buf`: this method promises the whole chunk,
+            // and a single `write_buf` may accept only part of it. Stopping there
+            // would drop the rest silently, which the peer decodes as truncation.
+            self.write_all_buf(&mut c).await?;
             Ok(())
         }
     }
@@ -264,6 +272,11 @@ pub trait SendStream: MaybeSend {
     ///
     /// Streams with higher values will be sent first, but are not guaranteed to arrive first.
     /// This matches the W3C WebTransport `sendOrder` convention (and quinn's scheduler).
+    ///
+    /// The full `i32` range is available so callers can bit-pack a composite ordering
+    /// (for example a track priority in the high bits and a sequence number in the low
+    /// bits) into a single value. Backends that cannot express that many distinct
+    /// levels approximate it, so treat the ordering as best-effort.
     fn set_priority(&mut self, order: u8);
 
     /// Mark the stream as finished, erroring on any future writes.

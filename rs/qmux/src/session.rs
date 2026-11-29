@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
@@ -8,16 +8,20 @@ use std::{
 
 use crate::config::Config;
 use crate::credit::Credit;
+use crate::rtt::{Rtt, SessionStats};
 use crate::sched::PriorityQueue;
 use crate::transport::{Reader, Transport, Writer};
 use crate::{
-    proto::varint_size, ApplicationClose, ConnectionClose, Error, Frame, ResetStream, StopSending,
-    Stream, StreamDir, StreamId, TransportParams, Version, MAX_FRAME_PAYLOAD,
+    proto::{max_stream_payload, varint_size},
+    ApplicationClose, ConnectionClose, Error, Frame, ResetStream, StopSending, Stream, StreamDir,
+    StreamId, TransportParams, Version, MAX_FRAME_PAYLOAD, MAX_FRAME_SIZE,
 };
 use bytes::{Buf, BufMut, Bytes};
 use tokio::sync::{mpsc, watch};
 use web_transport_proto::VarInt;
 use web_transport_trait as generic;
+
+use crate::shared::SharedRecv;
 
 /// How many inbound datagrams to buffer before dropping. Datagrams are
 /// unreliable, so a slow `recv_datagram` consumer sheds load here rather than
@@ -76,8 +80,10 @@ pub struct Session {
     outbound: PriorityQueue,
     outbound_priority: mpsc::UnboundedSender<Frame>,
 
-    accept_bi: Arc<tokio::sync::Mutex<mpsc::Receiver<(SendStream, RecvStream)>>>,
-    accept_uni: Arc<tokio::sync::Mutex<mpsc::Receiver<RecvStream>>>,
+    // Shared by every clone. See `SharedRecv` for why this is not a
+    // `tokio::sync::Mutex` around the receiver.
+    accept_bi: Arc<SharedRecv<(SendStream, RecvStream)>>,
+    accept_uni: Arc<SharedRecv<RecvStream>>,
 
     // Shared per-stream backend state (with the reader and writer tasks). The
     // frontend registers the streams it opens directly under this lock — see
@@ -115,7 +121,7 @@ pub struct Session {
     // Inbound datagrams (RFC 9221). The backend fans DATAGRAM frames into this
     // channel; `recv_datagram` drains it. Bounded and lossy — a slow reader
     // drops datagrams rather than stalling the session.
-    recv_datagram: Arc<tokio::sync::Mutex<mpsc::Receiver<Bytes>>>,
+    recv_datagram: Arc<SharedRecv<Bytes>>,
 
     // Outbound datagrams. `send_datagram` pushes payloads here; the backend loop
     // frames and writes them. Bounded and lossy so a backpressured transport
@@ -127,6 +133,20 @@ pub struct Session {
     // Resolved from the peer's transport parameters before the session is handed
     // to the caller (0 = the peer doesn't accept datagrams).
     datagram_max_size: Arc<AtomicUsize>,
+
+    // The peer's `max_record_size`, shared with the reader and writer tasks and
+    // handed to every `SendStream` we open so it can size its frames. Seeded with
+    // the draft-01 default until the peer's parameters arrive.
+    record_limit: Arc<AtomicU64>,
+
+    // Round-trip time measured from QX_PING exchanges, reported by `stats()` when
+    // the transport underneath has nothing better.
+    rtt: Arc<Rtt>,
+
+    // The transport's own view of the connection, when it has one. Preferred over
+    // `rtt`: the kernel's estimate needs no round trip of ours, so it is available
+    // from the first moment rather than one probe interval in.
+    socket_stats: Option<crate::SharedSocketStats>,
 
     // Closes the connection when the last `Session` clone drops. Never read.
     _guard: Arc<SessionGuard>,
@@ -265,6 +285,9 @@ struct SessionState<R: Reader> {
     // requests we've sent, bounding the sequence a received *response* may echo.
     last_ping_recv: Option<u64>,
     pings_sent: Arc<AtomicU64>,
+
+    // Matches QX_PING responses back to the requests the writer stamped.
+    rtt: Arc<Rtt>,
 }
 
 /// Pick the next outbound frame in strict priority order: control (lossless,
@@ -363,6 +386,10 @@ struct WriterState<W: Writer> {
     // which our last send landed — published for keep-alive and idle scheduling.
     base: tokio::time::Instant,
     last_send_at: Arc<AtomicU64>,
+
+    // Stamped when a QX_PING request reaches the wire. The timer allocates the
+    // sequence, but only the writer knows when it actually left.
+    rtt: Arc<Rtt>,
 }
 
 /// Outcome of a teardown-aware write (see [`WriterState::transmit_or_teardown`]).
@@ -475,6 +502,12 @@ impl<W: Writer> WriterState<W> {
             Frame::Stream(stream) if !stream.fin => Some((stream.id, stream.data.len() as u64)),
             _ => None,
         };
+        // Time the round trip from here, not from where the timer enqueued it: the
+        // control lane's queueing delay is ours, not the peer's.
+        let transmitted_ping = match &frame {
+            Frame::Ping(ping) if !ping.response => Some(ping.sequence),
+            _ => None,
+        };
 
         match &mut frame {
             Frame::ResetStream(reset) => {
@@ -517,11 +550,13 @@ impl<W: Writer> WriterState<W> {
                 send.sent_offset += len;
             }
         }
+        let now = tokio::time::Instant::now();
+        if let Some(sequence) = transmitted_ping {
+            self.rtt.sent(sequence, now);
+        }
         // Publish send progress for the timer's keep-alive and idle scheduling.
-        self.last_send_at.store(
-            millis_since(self.base, tokio::time::Instant::now()),
-            Ordering::Release,
-        );
+        self.last_send_at
+            .store(millis_since(self.base, now), Ordering::Release);
         Ok(())
     }
 }
@@ -572,6 +607,7 @@ mod writer_final_size_tests {
             closed: watch::Sender::new(None),
             base: tokio::time::Instant::now(),
             last_send_at: Arc::new(AtomicU64::new(0)),
+            rtt: Arc::new(Rtt::default()),
         };
 
         writer
@@ -618,6 +654,10 @@ mod writer_final_size_tests {
         let conn_credit = Credit::new(3);
         let mut send = SendStream {
             id,
+            version: crate::Version::QMux01,
+            record_limit: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                crate::proto::DEFAULT_MAX_RECORD_SIZE,
+            )),
             outbound,
             outbound_priority: priority,
             inbound_stopped: stopped_rx,
@@ -655,10 +695,10 @@ mod writer_final_size_tests {
 ///
 ///  - enqueues a `QX_PING` on the control lane once we've been silent on send for a
 ///    third of the idle window (the keep-alive cadence), and
-///  - closes the session once we've been silent on send and receive for a full
-///    idle window, deferred by at most one extra window while the reader or writer is
-///    backpressured — that's evidence the peer is alive and we simply can't get a
-///    keep-alive through (or aren't reading its replies).
+///  - closes the session once a full idle window passes with no activity that counts
+///    (see [`IdleActivity`]), deferred by at most one extra window while the reader or
+///    writer is backpressured — that's evidence the peer is alive and we simply can't
+///    get a keep-alive through (or aren't reading its replies).
 ///
 /// Only meaningful for the record-framed drafts (QMux01+) — the versions that
 /// negotiate an idle timeout — so it isn't spawned otherwise.
@@ -681,9 +721,82 @@ struct TimerState {
     // Published for the reader task, which rejects (draft-02) a QX_PING response
     // echoing a sequence we never sent.
     pings_sent: Arc<AtomicU64>,
+
+    // Cadence for RTT-measuring pings, or zero to send only keep-alives.
+    rtt_interval: std::time::Duration,
+}
+
+/// Decides which of the reader's and writer's clocks currently count as "activity"
+/// for the idle deadline.
+///
+/// A received frame always restarts the timer: it is the only direct proof the peer
+/// is still there. A send restarts it too, but at most once per receive (RFC 9000
+/// §10.1). That proviso is what keeps the deadline reachable: our own keep-alive
+/// pings advance `last_send_at`, so counting every send would let them restart the
+/// very deadline they exist to test, and a peer that goes silent while its socket
+/// still accepts our writes would never be reclaimed.
+///
+/// Crediting the first send after each receive is what still lets a mostly one-way
+/// sender stay open — its peer answers the keep-alive, and each answer re-arms the
+/// credit.
+struct IdleActivity {
+    /// Newest `last_recv_at` observed so far.
+    recv_seen: u64,
+    /// The send we last allowed to restart the deadline.
+    send_reset_at: u64,
+    /// Whether a send may restart the deadline (a receive has landed since the last
+    /// one that did).
+    send_credit: bool,
+}
+
+impl IdleActivity {
+    /// Start from the receive that established the session; the peer has just been
+    /// heard from, so a send may restart the deadline immediately.
+    fn new(recv_at: u64) -> Self {
+        Self {
+            recv_seen: recv_at,
+            send_reset_at: recv_at,
+            send_credit: true,
+        }
+    }
+
+    /// Fold in the latest clocks and return the millis of the newest activity that
+    /// counts toward the idle deadline.
+    fn observe(&mut self, recv_at: u64, send_at: u64) -> u64 {
+        if recv_at > self.recv_seen {
+            self.recv_seen = recv_at;
+            self.send_credit = true;
+        }
+        if self.send_credit && send_at > self.send_reset_at {
+            self.send_reset_at = send_at;
+            self.send_credit = false;
+        }
+        self.recv_seen.max(self.send_reset_at)
+    }
+}
+
+/// The RTT probe cadence for a configured interval: `None` when disabled.
+///
+/// Clamped to a whole millisecond because the timer stores its last-ping instant
+/// as millis since `base` (see [`millis_since`]). A shorter interval would put the
+/// reconstructed deadline at or before `now` on every wake-up, so `sleep_until`
+/// would return immediately and the loop would spin, flooding the control lane
+/// with pings. The keep-alive cadence is clamped for the same reason.
+fn rtt_cadence(interval: std::time::Duration) -> Option<std::time::Duration> {
+    (interval != std::time::Duration::ZERO)
+        .then(|| interval.max(std::time::Duration::from_millis(1)))
 }
 
 impl TimerState {
+    /// Read both clocks and fold them into `activity`, returning the millis of the
+    /// newest activity that counts toward the idle deadline.
+    fn observe_activity(&self, activity: &mut IdleActivity) -> u64 {
+        activity.observe(
+            self.last_recv_at.load(Ordering::Acquire),
+            self.last_send_at.load(Ordering::Acquire),
+        )
+    }
+
     async fn run(mut self) {
         let mut closed_rx = self.closed.subscribe();
 
@@ -703,13 +816,16 @@ impl TimerState {
         // establishment was signalled. 0 = disabled (both sides opted out), leaving
         // the timer with nothing to do.
         let idle_ms = self.idle_timeout_ms.load(Ordering::Acquire);
-        if idle_ms == 0 {
-            return;
-        }
-        let idle = std::time::Duration::from_millis(idle_ms);
+        let idle = (idle_ms != 0).then(|| std::time::Duration::from_millis(idle_ms));
         // Keep-alive cadence: a third of the idle window, clamped so a tiny timeout
         // doesn't yield a zero-duration interval.
-        let ping_every = std::time::Duration::from_millis((idle_ms / 3).max(1));
+        let keepalive_every = idle.map(|_| std::time::Duration::from_millis((idle_ms / 3).max(1)));
+        // RTT cadence, independent of the idle timeout: a peer may disable the
+        // timeout and still want latency reported.
+        let rtt_every = rtt_cadence(self.rtt_interval);
+        if idle.is_none() && rtt_every.is_none() {
+            return;
+        }
 
         // When we began deferring the idle close for backpressure, or `None` when
         // not deferring. Bounds the deferral to one extra idle window.
@@ -718,26 +834,35 @@ impl TimerState {
         // `last_send_at` frozen) doesn't make us re-enqueue one on every wake-up.
         let mut last_ping_ms = self.last_send_at.load(Ordering::Acquire);
         let mut next_ping_seq: u64 = 0;
+        let mut activity = IdleActivity::new(self.last_recv_at.load(Ordering::Acquire));
 
         loop {
-            let last_activity = instant_at(
-                self.base,
-                self.last_recv_at
-                    .load(Ordering::Acquire)
-                    .max(self.last_send_at.load(Ordering::Acquire)),
-            );
+            let last_activity = instant_at(self.base, self.observe_activity(&mut activity));
+            // Keep-alive is activity-gated: only silence on send makes one due.
             let ping_ref = instant_at(
                 self.base,
                 self.last_send_at.load(Ordering::Acquire).max(last_ping_ms),
             );
+            // RTT probing is not gated that way. An application that is actively
+            // sending is exactly when latency matters, and it is also when the
+            // keep-alive never fires, so measure off the last ping alone.
+            let rtt_ref = instant_at(self.base, last_ping_ms);
 
             // While deferring, wait out the remaining grace rather than the (stale)
             // idle deadline, so we don't busy-spin on an already-elapsed instant.
-            let idle_wake = match deferred_since {
-                Some(since) => since + idle,
-                None => last_activity + idle,
-            };
-            let wake = idle_wake.min(ping_ref + ping_every);
+            let deadlines = [
+                idle.map(|idle| match deferred_since {
+                    Some(since) => since + idle,
+                    None => last_activity + idle,
+                }),
+                keepalive_every.map(|every| ping_ref + every),
+                rtt_every.map(|every| rtt_ref + every),
+            ];
+            let wake = deadlines
+                .into_iter()
+                .flatten()
+                .min()
+                .expect("at least one deadline is armed");
 
             tokio::select! {
                 biased;
@@ -751,7 +876,9 @@ impl TimerState {
             // Skip the actual enqueue while the writer is wedged — a ping can't get
             // out anyway, and we mustn't pile them behind a stalled socket — but
             // still advance the marker so we don't spin.
-            if now >= ping_ref + ping_every {
+            let ping_due = keepalive_every.is_some_and(|every| now >= ping_ref + every)
+                || rtt_every.is_some_and(|every| now >= rtt_ref + every);
+            if ping_due {
                 if !self.writer_backpressured.load(Ordering::Acquire) {
                     let ping = Frame::Ping(crate::Ping {
                         sequence: next_ping_seq,
@@ -768,16 +895,15 @@ impl TimerState {
                 last_ping_ms = millis_since(self.base, now);
             }
 
-            // Idle close: due once we've been silent on send and receive for a full
-            // window. Draft-02 section 7.1 resets the timer for either direction.
-            let last_activity = instant_at(
-                self.base,
-                self.last_recv_at
-                    .load(Ordering::Acquire)
-                    .max(self.last_send_at.load(Ordering::Acquire)),
-            );
+            // Idle close: due once a full window has passed with no qualifying
+            // activity. Re-read the clocks; the ping we may have just enqueued does
+            // not itself buy another window (see [`IdleActivity`]).
+            let Some(idle) = idle else {
+                continue; // RTT probing only; nothing to close on
+            };
+            let last_activity = instant_at(self.base, self.observe_activity(&mut activity));
             if now < last_activity + idle {
-                deferred_since = None; // send or receive progressed — not idle
+                deferred_since = None; // qualifying activity progressed — not idle
                 continue;
             }
 
@@ -830,8 +956,18 @@ impl<R: Reader> SessionState<R> {
                         for frame in Frame::decode_record(data)? {
                             self.recv_frame(frame).await?;
                         }
-                    } else if let Some(frame) = Frame::decode(data, self.config.version)? {
-                        self.recv_frame(frame).await?;
+                    } else {
+                        // draft-00 §5.2: `max_frame_size` bounds the whole frame,
+                        // header included, and may only be raised from its initial
+                        // value — which we never do, so the initial value is what a
+                        // peer may send. Each message is one frame here. The legacy
+                        // binding predates the parameter and bounds nothing.
+                        if self.config.version == Version::QMux00 && data.len() > MAX_FRAME_SIZE {
+                            return Err(Error::FrameTooLarge);
+                        }
+                        if let Some(frame) = Frame::decode(data, self.config.version)? {
+                            self.recv_frame(frame).await?;
+                        }
                     }
                 }
                 _ = async { closed.wait_for(|err| err.is_some()).await.ok(); } => {
@@ -866,10 +1002,6 @@ impl<R: Reader> SessionState<R> {
                 self.recv_transport_parameters(params)?;
             }
             Frame::Stream(stream) => {
-                if stream.data.len() > MAX_FRAME_PAYLOAD {
-                    return Err(Error::FrameTooLarge);
-                }
-
                 if !stream.id.can_recv(self.is_server) {
                     return Err(Error::InvalidStreamId);
                 }
@@ -990,7 +1122,7 @@ impl<R: Reader> SessionState<R> {
                     inbound_data: rx,
                     inbound_reset: rx2,
                     outbound_priority: self.control.clone(),
-                    buffer: Bytes::new(),
+                    buffer: VecDeque::new(),
                     closed: None,
                     fin: false,
                     recv_credit,
@@ -1027,6 +1159,8 @@ impl<R: Reader> SessionState<R> {
 
                         let send_frontend = SendStream {
                             id: stream.id,
+                            version: self.config.version,
+                            record_limit: self.record_limit.clone(),
                             outbound: self.outbound.clone(),
                             outbound_priority: self.control.clone(),
                             inbound_stopped: rx,
@@ -1243,7 +1377,7 @@ impl<R: Reader> SessionState<R> {
             | Frame::StreamDataBlocked { .. }
             | Frame::StreamsBlockedBidi(_)
             | Frame::StreamsBlockedUni(_) => {}
-            // QX_PING: respond to requests, ignore responses.
+            // QX_PING: respond to requests, measure the round trip from responses.
             Frame::Ping(ping) => {
                 // Draft-02 tightens the sequence-number rules.
                 if self.config.version == Version::QMux02 {
@@ -1264,7 +1398,10 @@ impl<R: Reader> SessionState<R> {
                         self.last_ping_recv = Some(ping.sequence);
                     }
                 }
-                if !ping.response {
+                if ping.response {
+                    self.rtt
+                        .received(ping.sequence, tokio::time::Instant::now());
+                } else {
                     let response = Frame::Ping(crate::Ping {
                         sequence: ping.sequence,
                         response: true,
@@ -1525,6 +1662,9 @@ impl Session {
         // Count of keep-alive pings the timer has sent; the reader consults it to
         // validate draft-02 QX_PING responses. Shared between the two tasks.
         let pings_sent = Arc::new(AtomicU64::new(0));
+        // Round-trip samples from those pings: the writer stamps each request as it
+        // lands, the reader matches the responses, `stats()` reads the estimate.
+        let rtt = Arc::new(Rtt::default());
 
         // Last-activity clocks for the timer task. `base` is the shared origin; the
         // reader/writer publish their progress as millis since it (see
@@ -1551,6 +1691,9 @@ impl Session {
         // backpressure must never stall reads. The writer is the sole producer on
         // the wire, pulling the outbound queues in priority order and sharing the
         // stream maps + scalars above with the reader (no message-passing handoff).
+        // Read before the split: the halves go to separate tasks, and the stats
+        // source belongs to neither.
+        let socket_stats = transport.socket_stats();
         let (writer_half, reader_half) = transport.split();
         let mut writer = WriterState {
             writer: writer_half,
@@ -1564,6 +1707,7 @@ impl Session {
             closed: closed.clone(),
             base,
             last_send_at: last_send_at.clone(),
+            rtt: rtt.clone(),
         };
         tokio::spawn(async move { writer.run().await });
 
@@ -1640,6 +1784,7 @@ impl Session {
             idle_timeout_ms: idle_timeout_ms.clone(),
             last_ping_recv: None,
             pings_sent: pings_sent.clone(),
+            rtt: rtt.clone(),
         };
 
         // Timer task: owns the record-framed-draft idle timeout + keep-alive ping,
@@ -1658,6 +1803,7 @@ impl Session {
                 closed: closed.clone(),
                 established: established_rx.clone(),
                 pings_sent: pings_sent.clone(),
+                rtt_interval: config.rtt_interval,
             };
             tokio::spawn(timer.run());
         }
@@ -1713,8 +1859,8 @@ impl Session {
             config,
             outbound,
             outbound_priority: control_tx,
-            accept_bi: Arc::new(tokio::sync::Mutex::new(accept_bi_rx)),
-            accept_uni: Arc::new(tokio::sync::Mutex::new(accept_uni_rx)),
+            accept_bi: Arc::new(SharedRecv::new(accept_bi_rx)),
+            accept_uni: Arc::new(SharedRecv::new(accept_uni_rx)),
             streams,
             closed,
             negotiated,
@@ -1723,9 +1869,12 @@ impl Session {
             open_uni_credit,
             conn_send_credit,
             conn_recv_credit,
-            recv_datagram: Arc::new(tokio::sync::Mutex::new(recv_datagram_rx)),
+            recv_datagram: Arc::new(SharedRecv::new(recv_datagram_rx)),
             datagram_max_size,
+            record_limit,
             outbound_datagram: outbound_datagram_tx,
+            rtt,
+            socket_stats,
             _guard: guard,
         }
     }
@@ -1736,22 +1885,22 @@ impl generic::Session for Session {
     type RecvStream = RecvStream;
     type Error = Error;
 
+    fn stats(&self) -> impl generic::Stats {
+        let socket = self.socket_stats.as_ref();
+        SessionStats {
+            // Fall back to our own QX_PING measurement only when the transport
+            // can't answer; a TCP socket already knows before we've pinged once.
+            rtt: socket.and_then(|s| s.rtt()).or_else(|| self.rtt.get()),
+            estimated_send_rate: socket.and_then(|s| s.estimated_send_rate()),
+        }
+    }
+
     async fn accept_uni(&self) -> Result<Self::RecvStream, Self::Error> {
-        self.accept_uni
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(Error::Closed)
+        self.accept_uni.recv().await.ok_or(Error::Closed)
     }
 
     async fn accept_bi(&self) -> Result<(Self::SendStream, Self::RecvStream), Self::Error> {
-        self.accept_bi
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(Error::Closed)
+        self.accept_bi.recv().await.ok_or(Error::Closed)
     }
 
     async fn open_uni(&self) -> Result<Self::SendStream, Self::Error> {
@@ -1775,6 +1924,8 @@ impl generic::Session for Session {
         };
         let send_frontend = SendStream {
             id,
+            version: self.config.version,
+            record_limit: self.record_limit.clone(),
             outbound: self.outbound.clone(),
             outbound_priority: self.outbound_priority.clone(),
             inbound_stopped: rx,
@@ -1830,6 +1981,8 @@ impl generic::Session for Session {
         };
         let send_frontend = SendStream {
             id,
+            version: self.config.version,
+            record_limit: self.record_limit.clone(),
             outbound: self.outbound.clone(),
             outbound_priority: self.outbound_priority.clone(),
             inbound_stopped: rx,
@@ -1863,7 +2016,7 @@ impl generic::Session for Session {
             inbound_data: rx,
             inbound_reset: rx2,
             outbound_priority: self.outbound_priority.clone(),
-            buffer: Bytes::new(),
+            buffer: VecDeque::new(),
             closed: None,
             fin: false,
             recv_credit,
@@ -1941,12 +2094,7 @@ impl generic::Session for Session {
     }
 
     async fn recv_datagram(&self) -> Result<Bytes, Self::Error> {
-        self.recv_datagram
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(Error::Closed)
+        self.recv_datagram.recv().await.ok_or(Error::Closed)
     }
 
     fn protocol(&self) -> Option<&str> {
@@ -1981,6 +2129,12 @@ struct SendState {
 /// The send half of a multiplexed stream.
 pub struct SendStream {
     id: StreamId,
+    version: Version,
+
+    /// The peer's `max_record_size`, shared with the writer task: seeded with the
+    /// draft-01 default and raised once the peer's transport parameters arrive.
+    /// Unused on the wire formats that have no record layer.
+    record_limit: Arc<AtomicU64>,
 
     outbound: PriorityQueue,                         // STREAM
     outbound_priority: mpsc::UnboundedSender<Frame>, // RESET_STREAM
@@ -1999,6 +2153,20 @@ pub struct SendStream {
 }
 
 impl SendStream {
+    /// The largest STREAM frame the peer accepts, in bytes.
+    ///
+    /// Record-framed drafts negotiate it: a frame rides in one record, so the
+    /// peer's `max_record_size` is the limit. draft-00 and the legacy binding have
+    /// no record layer and negotiate nothing, so draft-00's whole-frame
+    /// `max_frame_size` stands in.
+    fn frame_budget(&self) -> u64 {
+        if self.version.uses_records() {
+            self.record_limit.load(Ordering::Acquire)
+        } else {
+            MAX_FRAME_SIZE as u64
+        }
+    }
+
     fn recv_stop(&mut self, code: VarInt) -> Error {
         if let Some(error) = &self.closed {
             return error.clone();
@@ -2119,7 +2287,17 @@ impl generic::SendStream for SendStream {
         let mut total = 0;
 
         while buf.has_remaining() {
-            let chunk_len = buf.chunk().len().min(MAX_FRAME_PAYLOAD) as u64;
+            // Size from the peer's frame budget and this frame's actual header,
+            // then apply the compatibility ceiling for released receivers.
+            let max_payload =
+                max_stream_payload(self.version, self.frame_budget(), self.id, self.offset)
+                    .min(MAX_FRAME_PAYLOAD as u64);
+            if max_payload == 0 {
+                // Unreachable with a conforming peer: max_record_size is validated
+                // against the draft-01 minimum on arrival. Fail rather than loop.
+                return Err(Error::FrameTooLarge);
+            }
+            let chunk_len = (buf.chunk().len() as u64).min(max_payload);
 
             // Wait for queue capacity and flow-control credit *before* taking any
             // bytes out of `buf`. Callers race this future against other work (moq
@@ -2238,7 +2416,15 @@ pub struct RecvStream {
     inbound_data: mpsc::UnboundedReceiver<Stream>,
     inbound_reset: mpsc::UnboundedReceiver<ResetStream>,
 
-    buffer: Bytes,
+    /// Received but unread chunks, in stream order. A queue rather than a single
+    /// chunk because `closed` also drains STREAM frames to observe the FIN, so
+    /// data can arrive while a partially read chunk is still outstanding.
+    ///
+    /// Under QMux the receive window bounds this: chunks are only charged to flow
+    /// control as they're read out. `Version::WebTransport` has no flow control,
+    /// so an unread stream is unbounded there — but it already is upstream in
+    /// `inbound_data`, which this queue only drains from.
+    buffer: VecDeque<Bytes>,
 
     closed: Option<Error>,
     fin: bool,
@@ -2259,6 +2445,33 @@ impl RecvStream {
 
         self.closed = Some(Error::StreamReset(code));
         Error::StreamReset(code)
+    }
+
+    /// Queue a received chunk for the application to read.
+    ///
+    /// Empty chunks are dropped so the queue head is always readable; a STREAM
+    /// frame can carry no payload (an empty FIN, for example), and its `fin` flag
+    /// is tracked separately.
+    fn recv_data(&mut self, data: Bytes) {
+        if !data.is_empty() {
+            self.buffer.push_back(data);
+        }
+    }
+
+    /// Take up to `max` bytes from the head of the queue, charging them to flow
+    /// control. Returns `None` only when nothing is buffered.
+    fn take_buffered(&mut self, max: usize) -> Option<Bytes> {
+        let chunk = self.buffer.front_mut()?;
+        let to_read = max.min(chunk.len());
+        let data = chunk.split_to(to_read);
+        if chunk.is_empty() {
+            self.buffer.pop_front();
+        }
+
+        // Report consumed bytes and send window updates if needed
+        self.report_consumed(to_read as u64);
+
+        Some(data)
     }
 
     /// Report consumed bytes to flow control, sending window updates as needed.
@@ -2308,13 +2521,7 @@ impl generic::RecvStream for RecvStream {
 
     async fn read_chunk(&mut self, max: usize) -> Result<Option<Bytes>, Self::Error> {
         loop {
-            if !self.buffer.is_empty() {
-                let to_read = max.min(self.buffer.len());
-                let data = self.buffer.split_to(to_read);
-
-                // Report consumed bytes and send window updates if needed
-                self.report_consumed(to_read as u64);
-
+            if let Some(data) = self.take_buffered(max) {
                 return Ok(Some(data));
             }
 
@@ -2330,7 +2537,7 @@ impl generic::RecvStream for RecvStream {
                 Some(stream) = self.inbound_data.recv() => {
                     assert_eq!(stream.id, self.id);
                     self.fin = stream.fin;
-                    self.buffer = stream.data;
+                    self.recv_data(stream.data);
                 }
                 Some(reset) = self.inbound_reset.recv() => {
                     return Err(self.recv_reset(reset.code));
@@ -2344,12 +2551,9 @@ impl generic::RecvStream for RecvStream {
         &mut self,
         buf: &mut B,
     ) -> Result<Option<usize>, Self::Error> {
-        if !self.buffer.is_empty() {
-            let to_read = buf.remaining_mut().min(self.buffer.len());
-            buf.put(self.buffer.split_to(to_read));
-
-            self.report_consumed(to_read as u64);
-
+        if let Some(data) = self.take_buffered(buf.remaining_mut()) {
+            let to_read = data.len();
+            buf.put(data);
             return Ok(Some(to_read));
         }
 
@@ -2389,9 +2593,11 @@ impl generic::RecvStream for RecvStream {
                 Some(reset) = self.inbound_reset.recv() => {
                     return Err(self.recv_reset(reset.code));
                 }
+                // Observing the FIN means draining data frames, which have to
+                // queue behind anything a partial read left unread.
                 Some(stream) = self.inbound_data.recv() => {
                     assert_eq!(stream.id, self.id);
-                    self.buffer = stream.data;
+                    self.recv_data(stream.data);
                     self.fin = stream.fin;
                 }
                 else => {
@@ -2412,8 +2618,31 @@ mod timer_tests {
 
     use tokio::sync::{mpsc, watch};
 
-    use super::TimerState;
+    use super::{rtt_cadence, TimerState};
     use crate::Error;
+
+    /// The probe cadence must never be sub-millisecond.
+    ///
+    /// The timer reconstructs its last-ping instant from a millisecond counter, so
+    /// a shorter interval leaves the deadline at or before `now` on every wake-up:
+    /// the loop stops sleeping and floods the control lane with pings. The
+    /// keep-alive cadence is clamped for exactly this reason.
+    #[test]
+    fn rtt_cadence_is_clamped_to_a_whole_milli() {
+        assert_eq!(rtt_cadence(Duration::ZERO), None, "zero disables probing");
+        for tiny in [Duration::from_nanos(1), Duration::from_micros(500)] {
+            assert_eq!(
+                rtt_cadence(tiny),
+                Some(Duration::from_millis(1)),
+                "{tiny:?} must not yield a sub-milli cadence"
+            );
+        }
+        assert_eq!(
+            rtt_cadence(Duration::from_secs(1)),
+            Some(Duration::from_secs(1)),
+            "a sane interval passes through"
+        );
+    }
 
     /// Handles for driving a `TimerState` in isolation, without a real transport.
     struct Harness {
@@ -2449,6 +2678,7 @@ mod timer_tests {
             closed: closed.clone(),
             established,
             pings_sent: Arc::new(AtomicU64::new(0)),
+            rtt_interval: std::time::Duration::ZERO,
         };
         tokio::spawn(timer.run());
 
@@ -2523,23 +2753,60 @@ mod timer_tests {
         );
     }
 
-    /// Successful outbound frames reset the same idle deadline as inbound frames.
-    /// A one-way sender must remain open while its writes continue beyond a full
-    /// idle window, even when the peer sends nothing back.
+    /// Successful outbound frames reset the same idle deadline as inbound frames,
+    /// so a mostly one-way sender stays open across many idle windows while its
+    /// peer is still answering — here at a keep-alive-like cadence, far slower
+    /// than the writes.
     #[tokio::test]
     async fn send_progress_averts_idle_close() {
         let h = spawn_timer(100);
 
         let base = tokio::time::Instant::now();
-        for _ in 0..6 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        for i in 0..12 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
             let elapsed = base.elapsed().as_millis() as u64;
             h.last_send_at.store(elapsed, Ordering::Release);
+            // The peer answers roughly every third write, as a live peer
+            // responding to QX_PING would.
+            if i % 3 == 0 {
+                h.last_recv_at.store(elapsed, Ordering::Release);
+            }
         }
         assert!(
             h.closed.borrow().is_none(),
-            "a session that keeps sending must not be idle-closed"
+            "a one-way sender whose peer still answers must not be idle-closed"
         );
+    }
+
+    /// A peer that has gone silent must be closed even while our own side keeps
+    /// sending successfully.
+    ///
+    /// Only a *received* frame proves the peer is alive. Our keep-alive pings (and
+    /// any application writes into a socket that still accepts them) advance
+    /// `last_send_at`, so letting every send reset the deadline lets us hold a dead
+    /// session open by talking to ourselves — the timeout can never fire.
+    #[tokio::test]
+    async fn idle_close_when_peer_silent_despite_our_sends() {
+        let h = spawn_timer(100);
+
+        // Our writes keep landing for well over two idle windows; the peer never
+        // says anything back.
+        let base = tokio::time::Instant::now();
+        let pump = tokio::spawn({
+            let last_send_at = h.last_send_at.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    last_send_at.store(base.elapsed().as_millis() as u64, Ordering::Release);
+                }
+            }
+        });
+
+        let reason = tokio::time::timeout(Duration::from_millis(600), closed_reason(&h))
+            .await
+            .expect("a silent peer must idle-close even while we keep sending");
+        assert!(matches!(reason, Error::IdleTimeout), "got {reason:?}");
+        pump.abort();
     }
 }
 
@@ -2592,6 +2859,10 @@ mod send_offset_tests {
         let (_stop_tx, stop_rx) = mpsc::unbounded_channel();
         let mut send = SendStream {
             id,
+            version: crate::Version::QMux01,
+            record_limit: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                crate::proto::DEFAULT_MAX_RECORD_SIZE,
+            )),
             outbound: outbound.clone(),
             outbound_priority: control,
             inbound_stopped: stop_rx,
@@ -2652,6 +2923,10 @@ mod write_cancel_tests {
         let (_stop_tx, stop_rx) = mpsc::unbounded_channel();
         SendStream {
             id: StreamId::new(0, StreamDir::Uni, false),
+            version: crate::Version::QMux01,
+            record_limit: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                crate::proto::DEFAULT_MAX_RECORD_SIZE,
+            )),
             outbound,
             outbound_priority: control,
             inbound_stopped: stop_rx,
@@ -3061,6 +3336,38 @@ mod recv_open_tests {
         assert_eq!(recv.read_all().await.unwrap().as_ref(), b"12345");
     }
 
+    /// `closed` has to drain STREAM frames to observe the FIN, so the data it
+    /// pulls off the wire must queue behind whatever a partial `read_chunk` left
+    /// unread. Overwriting the unread remainder instead doesn't just lose those
+    /// bytes: the next read silently resumes at a later stream offset, so the
+    /// application decodes a splice of two positions as contiguous.
+    #[tokio::test]
+    async fn closed_preserves_partially_read_data() {
+        let (session, tx) = scripted_session();
+
+        tx.send(uni_stream_at(0, 0, b"hello", false)).unwrap();
+        let mut recv = tokio::time::timeout(Duration::from_secs(1), session.accept_uni())
+            .await
+            .expect("accept_uni timed out")
+            .expect("accept_uni failed");
+
+        // Read part of the first chunk, leaving "llo" buffered.
+        let head = recv.read_chunk(2).await.unwrap().expect("first chunk");
+        assert_eq!(head.as_ref(), b"he");
+
+        // More data arrives while the application is awaiting `closed`, which
+        // returns once the FIN lands.
+        tx.send(uni_stream_at(0, 5, b"world", false)).unwrap();
+        tx.send(uni_stream_at(0, 10, b"!", true)).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), recv.closed())
+            .await
+            .expect("closed timed out")
+            .expect("stream finished cleanly");
+
+        // Reads resume at offset 2, in order, with nothing dropped.
+        assert_eq!(recv.read_all().await.unwrap().as_ref(), b"lloworld!");
+    }
+
     /// Older QMux drafts were emitted by implementations that always wrote a
     /// zero final size. Keep accepting those resets until draft-03 while still
     /// retaining the stream's terminal state.
@@ -3087,6 +3394,268 @@ mod recv_open_tests {
             .expect("connection closed after legacy reset")
             .expect("accept_uni failed");
         assert_eq!(next.read_all().await.unwrap().as_ref(), b"ok");
+    }
+}
+
+// STREAM frame sizing. What we accept is bounded by the `max_record_size` we
+// advertised (enforced on the record, not on the frame inside it). What we send
+// also keeps the compatibility ceiling required by released receivers.
+#[cfg(test)]
+mod stream_payload_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use tokio::sync::mpsc;
+    use web_transport_trait::{RecvStream as _, SendStream as _, Session as _};
+
+    use super::{Reader, Session, Transport, Writer};
+    use crate::proto::{Frame, Stream, DEFAULT_MAX_RECORD_SIZE};
+    use crate::{Config, Error, StreamDir, StreamId, Version, MAX_FRAME_PAYLOAD};
+
+    /// A scripted transport that also keeps every record the session wrote, so a
+    /// test can measure the frames it emitted.
+    struct ScriptedTransport {
+        incoming: mpsc::UnboundedReceiver<Bytes>,
+        outgoing: Arc<Mutex<Vec<Bytes>>>,
+    }
+
+    struct ScriptedWriter {
+        outgoing: Arc<Mutex<Vec<Bytes>>>,
+    }
+
+    struct ScriptedReader {
+        incoming: mpsc::UnboundedReceiver<Bytes>,
+    }
+
+    impl Transport for ScriptedTransport {
+        type Writer = ScriptedWriter;
+        type Reader = ScriptedReader;
+
+        fn split(self) -> (ScriptedWriter, ScriptedReader) {
+            (
+                ScriptedWriter {
+                    outgoing: self.outgoing,
+                },
+                ScriptedReader {
+                    incoming: self.incoming,
+                },
+            )
+        }
+    }
+
+    impl Writer for ScriptedWriter {
+        async fn send(&mut self, data: Bytes) -> Result<(), Error> {
+            self.outgoing.lock().unwrap().push(data);
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    impl Reader for ScriptedReader {
+        async fn recv(&mut self) -> Result<Bytes, Error> {
+            match self.incoming.recv().await {
+                Some(bytes) => Ok(bytes),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    struct Peer {
+        inbound: mpsc::UnboundedSender<Bytes>,
+        outbound: Arc<Mutex<Vec<Bytes>>>,
+    }
+
+    impl Peer {
+        /// Announce the peer's transport parameters, which is what publishes its
+        /// `max_record_size` (and the credit our sends need).
+        fn params(&self, max_record_size: u64) {
+            let mut params = Config::new(Version::QMux01).to_transport_params();
+            params.max_record_size = max_record_size;
+            self.inbound
+                .send(
+                    Frame::TransportParameters(params)
+                        .encode(Version::QMux01)
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+
+        /// Every record carrying a STREAM frame, in send order.
+        fn stream_records(&self) -> Vec<Bytes> {
+            self.outbound
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|record| {
+                    Frame::decode_record((*record).clone())
+                        .map(|frames| frames.iter().any(|f| matches!(f, Frame::Stream(_))))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// A client session fed by a scripted peer.
+    fn scripted_session(version: Version) -> (Session, Peer) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let outbound = Arc::new(Mutex::new(Vec::new()));
+        let session = Session::new(
+            ScriptedTransport {
+                incoming: rx,
+                outgoing: outbound.clone(),
+            },
+            false,
+            Config::new(version),
+        );
+        (
+            session,
+            Peer {
+                inbound: tx,
+                outbound,
+            },
+        )
+    }
+
+    /// A STREAM frame on a server-initiated uni stream (peer-initiated, since the
+    /// session under test is the client).
+    fn uni_stream(version: Version, index: u64, data: Vec<u8>, fin: bool) -> Bytes {
+        Frame::Stream(Stream {
+            id: StreamId::new(index, StreamDir::Uni, true),
+            offset: 0,
+            data: Bytes::from(data),
+            fin,
+        })
+        .encode(version)
+        .unwrap()
+    }
+
+    async fn read_uni(session: &Session) -> Vec<u8> {
+        let mut recv = tokio::time::timeout(Duration::from_secs(1), session.accept_uni())
+            .await
+            .expect("accept_uni timed out")
+            .expect("accept_uni failed");
+        recv.read_all().await.unwrap().to_vec()
+    }
+
+    /// Wait for the session to write `count` records carrying stream data.
+    async fn wait_for_stream_records(peer: &Peer, count: usize) -> Vec<Bytes> {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let records = peer.stream_records();
+                if records.len() >= count {
+                    return records;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the session did not write the expected stream records")
+    }
+
+    fn stream_payload_len(record: &Bytes) -> usize {
+        Frame::decode_record(record.clone())
+            .unwrap()
+            .into_iter()
+            .find_map(|frame| match frame {
+                Frame::Stream(stream) => Some(stream.data.len()),
+                _ => None,
+            })
+            .expect("record did not contain a STREAM frame")
+    }
+
+    /// A record of exactly the `max_record_size` we advertised: a 5-byte STREAM
+    /// header plus 16377 payload bytes. Refusing this refuses the very size the
+    /// handshake invited — and a peer chunking at any other header budget (an
+    /// older release, a third-party stack) lands in this range too.
+    #[tokio::test]
+    async fn record_sized_stream_frame_is_delivered() {
+        let (session, peer) = scripted_session(Version::QMux01);
+
+        let payload = vec![0x5a; DEFAULT_MAX_RECORD_SIZE as usize - 5];
+        let frame = uni_stream(Version::QMux01, 0, payload.clone(), true);
+        assert_eq!(frame.len(), DEFAULT_MAX_RECORD_SIZE as usize);
+        peer.inbound.send(frame).unwrap();
+
+        assert_eq!(read_uni(&session).await, payload);
+    }
+
+    /// draft-00 §5.2 bounds the whole frame at `max_frame_size`, so a frame of
+    /// exactly that size — header included — is legal and must be delivered.
+    #[tokio::test]
+    async fn qmux00_max_size_frame_is_delivered() {
+        let (session, peer) = scripted_session(Version::QMux00);
+
+        let payload = vec![0x5a; crate::MAX_FRAME_SIZE - 5];
+        let frame = uni_stream(Version::QMux00, 0, payload.clone(), true);
+        assert_eq!(frame.len(), crate::MAX_FRAME_SIZE);
+        peer.inbound.send(frame).unwrap();
+
+        assert_eq!(read_uni(&session).await, payload);
+    }
+
+    /// One byte past it is a frame-size violation, which draft-00 §5.2 requires
+    /// closing the connection over.
+    #[tokio::test]
+    async fn qmux00_oversized_frame_closes_the_session() {
+        let (session, peer) = scripted_session(Version::QMux00);
+
+        let frame = uni_stream(
+            Version::QMux00,
+            0,
+            vec![0x5a; crate::MAX_FRAME_SIZE - 4],
+            true,
+        );
+        assert_eq!(frame.len(), crate::MAX_FRAME_SIZE + 1);
+        peer.inbound.send(frame).unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(1), session.closed())
+            .await
+            .expect("the session stayed open on an oversized frame");
+        assert!(matches!(err, Error::FrameTooLarge), "got {err:?}");
+    }
+
+    /// Released receivers enforce the historical payload ceiling even though the
+    /// record they advertise can hold a slightly larger STREAM frame.
+    #[tokio::test]
+    async fn stream_payloads_stay_within_the_released_receiver_ceiling() {
+        let (session, peer) = scripted_session(Version::QMux01);
+        peer.params(DEFAULT_MAX_RECORD_SIZE);
+
+        let mut send = tokio::time::timeout(Duration::from_secs(1), session.open_uni())
+            .await
+            .expect("open_uni timed out")
+            .expect("open_uni failed");
+        send.write(&vec![0x5a; DEFAULT_MAX_RECORD_SIZE as usize * 2])
+            .await
+            .unwrap();
+
+        let records = wait_for_stream_records(&peer, 1).await;
+        assert_eq!(stream_payload_len(&records[0]), MAX_FRAME_PAYLOAD);
+    }
+
+    /// A larger peer record limit does not bypass the compatibility ceiling.
+    #[tokio::test]
+    async fn larger_record_limit_keeps_the_compatibility_ceiling() {
+        const MAX_RECORD_SIZE: u64 = 32_768;
+
+        let (session, peer) = scripted_session(Version::QMux01);
+        peer.params(MAX_RECORD_SIZE);
+
+        let mut send = tokio::time::timeout(Duration::from_secs(1), session.open_uni())
+            .await
+            .expect("open_uni timed out")
+            .expect("open_uni failed");
+        send.write(&vec![0x5a; MAX_RECORD_SIZE as usize * 2])
+            .await
+            .unwrap();
+
+        let records = wait_for_stream_records(&peer, 1).await;
+        assert_eq!(stream_payload_len(&records[0]), MAX_FRAME_PAYLOAD);
     }
 }
 

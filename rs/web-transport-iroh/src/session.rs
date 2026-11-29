@@ -1,15 +1,16 @@
 use std::{
     fmt,
-    future::{Future, poll_fn},
+    future::Future,
     io::Cursor,
     ops::Deref,
     pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll, ready},
+    task::{Context, Poll, Waker},
 };
 
 use bytes::{Bytes, BytesMut};
 use iroh::endpoint::{self, Connection, PathStats};
+use kio::{Fan, Waiter};
 use n0_future::{
     FuturesUnordered,
     stream::{Stream, StreamExt},
@@ -36,10 +37,14 @@ pub struct Session {
 }
 
 impl Session {
-    /// Create a new session from a raw QUIC connection and a URL.
+    /// Create a new session from a raw QUIC connection.
     ///
-    /// This is used to pretend like a QUIC connection is a WebTransport session.
-    /// It's a hack, but it makes it much easier to support WebTransport and raw QUIC simultaneously.
+    /// This is used to pretend like a QUIC connection is a WebTransport session,
+    /// making it easier to support WebTransport and raw QUIC simultaneously.
+    ///
+    /// There is no HTTP/3 exchange, so [`Self::request`] and [`Self::response`] both
+    /// return `None`. [`Self::protocol`] reports the ALPN negotiated by the QUIC
+    /// handshake instead.
     pub fn raw(conn: Connection) -> Self {
         Self { conn, h3: None }
     }
@@ -96,10 +101,24 @@ impl Session {
         self.h3.as_ref().map(|s| &s.response)
     }
 
+    /// Returns the application protocol negotiated for this session.
+    ///
+    /// For an HTTP/3 session this is the subprotocol the server selected via
+    /// `WT-Protocol`; for a raw QUIC session it is the negotiated ALPN.
+    /// Returns `None` if neither was negotiated or the ALPN is not valid UTF-8.
+    pub fn protocol(&self) -> Option<&str> {
+        match self.h3.as_ref() {
+            None => std::str::from_utf8(self.conn.alpn()).ok(),
+            Some(h3) => h3.response.protocol.as_deref(),
+        }
+    }
+
     /// Accept a new unidirectional stream. See [`iroh::endpoint::Connection::accept_uni`].
     pub async fn accept_uni(&self) -> Result<RecvStream, SessionError> {
         if let Some(h3) = &self.h3 {
-            poll_fn(|cx| h3.accept.lock().unwrap().poll_accept_uni(cx)).await
+            // `kio::wait` owns the waiter, so dropping this future — a `timeout` that
+            // expires, say — also drops its registration in `H3SessionAccept`.
+            kio::wait(|waiter| poll_accept_uni_shared(&h3.accept, waiter)).await
         } else {
             self.conn
                 .accept_uni()
@@ -112,7 +131,7 @@ impl Session {
     /// Accept a new bidirectional stream. See [`iroh::endpoint::Connection::accept_bi`].
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), SessionError> {
         if let Some(h3) = &self.h3 {
-            poll_fn(|cx| h3.accept.lock().unwrap().poll_accept_bi(cx)).await
+            kio::wait(|waiter| poll_accept_bi_shared(&h3.accept, waiter)).await
         } else {
             self.conn
                 .accept_bi()
@@ -347,6 +366,67 @@ type PendingUni =
 type PendingBi = dyn Future<Output = Result<Option<(endpoint::SendStream, endpoint::RecvStream)>, SessionError>>
     + Send;
 
+// Poll the shared accept state, then wake the *other* accepters once the lock is
+// released.
+//
+// `H3SessionAccept` does not wake them itself: a waker is free to resume its task
+// inline, and the first thing a resumed accepter does is take this same lock. An
+// arrival or a failure is exactly what the others are parked waiting to retry
+// after, so `Ready` is the signal.
+fn poll_accept_uni_shared(
+    accept: &Mutex<H3SessionAccept>,
+    waiter: &Waiter,
+) -> Poll<Result<RecvStream, SessionError>> {
+    let (result, waiters, hold) = {
+        let mut accept = accept.lock().unwrap();
+        let waiters = accept.uni_waiters.clone();
+
+        // The poll below drives the shared accept futures with this list's waker, and one
+        // of them may wake it inline. `Fan` holds those back while this guard is alive.
+        let hold = waiters.hold();
+        let result = accept.poll_accept_uni(waiter);
+
+        (result, waiters, hold)
+    };
+
+    // Dropped after the accept lock, never before: that is where a held-back wake is
+    // delivered, and delivering it under the lock is the hazard the hold exists for.
+    drop(hold);
+
+    if result.is_ready() {
+        waiters.wake();
+    }
+
+    result
+}
+
+fn poll_accept_bi_shared(
+    accept: &Mutex<H3SessionAccept>,
+    waiter: &Waiter,
+) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
+    let (result, waiters, hold) = {
+        let mut accept = accept.lock().unwrap();
+        let waiters = accept.bi_waiters.clone();
+
+        // The poll below drives the shared accept futures with this list's waker, and one
+        // of them may wake it inline. `Fan` holds those back while this guard is alive.
+        let hold = waiters.hold();
+        let result = accept.poll_accept_bi(waiter);
+
+        (result, waiters, hold)
+    };
+
+    // Dropped after the accept lock, never before: that is where a held-back wake is
+    // delivered, and delivering it under the lock is the hazard the hold exists for.
+    drop(hold);
+
+    if result.is_ready() {
+        waiters.wake();
+    }
+
+    result
+}
+
 // Logic just for accepting streams, which is annoying because of the stream header.
 struct H3SessionAccept {
     session_id: VarInt,
@@ -362,6 +442,20 @@ struct H3SessionAccept {
     // Keep track of work being done to read/write the WebTransport stream header.
     pending_uni: FuturesUnordered<Pin<Box<PendingUni>>>,
     pending_bi: FuturesUnordered<Pin<Box<PendingBi>>>,
+
+    // Waiters from concurrent callers of accept_bi / accept_uni.
+    // Every clone of the session polls this one struct, so an arrival has to be fanned
+    // out: each caller registers here and all of them are woken when a stream lands —
+    // by the caller that saw it, once it has released the lock on this struct.
+    bi_waiters: Fan,
+    uni_waiters: Fan,
+
+    // `Waker::from(waiters.clone())`, cached so the inner accept futures are polled with
+    // the same waker every time. That waker outlives every caller, so an accepter that
+    // drops its future cannot take the wakeup path with it, and the layer below holds
+    // one registration rather than one per caller.
+    bi_waker: Waker,
+    uni_waker: Waker,
 }
 
 impl H3SessionAccept {
@@ -375,6 +469,11 @@ impl H3SessionAccept {
             Some((conn.accept_bi().await, conn))
         }));
 
+        let bi_waiters = Fan::new();
+        let uni_waiters = Fan::new();
+        let bi_waker = bi_waiters.waker();
+        let uni_waker = uni_waiters.waker();
+
         Self {
             session_id,
 
@@ -386,21 +485,47 @@ impl H3SessionAccept {
 
             pending_uni: FuturesUnordered::new(),
             pending_bi: FuturesUnordered::new(),
+
+            bi_waiters,
+            uni_waiters,
+            bi_waker,
+            uni_waker,
         }
     }
 
-    // This is poll-based because we accept and decode streams in parallel.
-    // In async land I would use tokio::JoinSet, but that requires a runtime.
-    // It's better to use FuturesUnordered instead because it's agnostic.
-    pub fn poll_accept_uni(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<RecvStream, SessionError>> {
+    /// Poll for the next unidirectional WebTransport stream.
+    ///
+    /// `waiter` is parked until a stream arrives, the accept fails, or the caller drops
+    /// it. The registration is weak and owned by the caller: keep the [`Waiter`] alive
+    /// until it is woken, or it will be reclaimed and nothing will wake you. Drive this
+    /// with [`kio::wait`], which holds the waiter inside the future it builds.
+    ///
+    /// A `Ready` here means every *other* parked accepter should be woken so it can
+    /// retry. This does not do that itself — see `poll_accept_uni_shared`, which wakes
+    /// them once the lock on this struct is released.
+    //
+    // Poll-based because we accept and decode streams in parallel. In async land this
+    // would be a `tokio::JoinSet`, but that needs a runtime; `FuturesUnordered` is
+    // runtime-agnostic.
+    pub fn poll_accept_uni(&mut self, waiter: &Waiter) -> Poll<Result<RecvStream, SessionError>> {
+        // Register before polling, not on the way out: the shared waker can fire from the
+        // layer below at any point here, and a wake that lands before the caller is on
+        // the list would be lost.
+        self.uni_waiters.register(waiter);
+
+        let waker = self.uni_waker.clone();
+        let cx = &mut Context::from_waker(&waker);
+
         loop {
             // Accept any new streams.
             if let Poll::Ready(Some(res)) = self.accept_uni.poll_next(cx) {
                 // Start decoding the header and add the future to the list of pending streams.
-                let recv = res?;
+                let recv = match res {
+                    Ok(recv) => recv,
+                    Err(e) => {
+                        return Poll::Ready(Err(e.into()));
+                    }
+                };
                 let pending = Self::decode_uni(recv, self.session_id);
                 self.pending_uni.push(Box::pin(pending));
 
@@ -408,14 +533,14 @@ impl H3SessionAccept {
             }
 
             // Poll the list of pending streams.
-            let (typ, recv) = match ready!(self.pending_uni.poll_next(cx)) {
-                Some(Ok(res)) => res,
-                Some(Err(err)) => {
+            let (typ, recv) = match self.pending_uni.poll_next(cx) {
+                Poll::Ready(Some(Ok(res))) => res,
+                Poll::Ready(Some(Err(err))) => {
                     // Ignore the error, the stream was probably reset early.
                     tracing::warn!("failed to decode unidirectional stream: {err:?}");
                     continue;
                 }
-                None => return Poll::Pending,
+                Poll::Ready(None) | Poll::Pending => return Poll::Pending,
             };
 
             // Decide if we keep looping based on the type.
@@ -463,15 +588,31 @@ impl H3SessionAccept {
         Ok((typ, recv))
     }
 
+    /// Poll for the next bidirectional WebTransport stream.
+    ///
+    /// The same contract as [`poll_accept_uni`](Self::poll_accept_uni): the `waiter`
+    /// registration is weak and owned by the caller, and a `Ready` is what the other
+    /// parked accepters need to be woken for.
     pub fn poll_accept_bi(
         &mut self,
-        cx: &mut Context<'_>,
+        waiter: &Waiter,
     ) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
+        // Register before polling; see `poll_accept_uni`.
+        self.bi_waiters.register(waiter);
+
+        let waker = self.bi_waker.clone();
+        let cx = &mut Context::from_waker(&waker);
+
         loop {
             // Accept any new streams.
             if let Poll::Ready(Some(res)) = self.accept_bi.poll_next(cx) {
                 // Start decoding the header and add the future to the list of pending streams.
-                let (send, recv) = res?;
+                let (send, recv) = match res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        return Poll::Ready(Err(e.into()));
+                    }
+                };
                 let pending = Self::decode_bi(send, recv, self.session_id);
                 self.pending_bi.push(Box::pin(pending));
 
@@ -479,14 +620,14 @@ impl H3SessionAccept {
             }
 
             // Poll the list of pending streams.
-            let res = match ready!(self.pending_bi.poll_next(cx)) {
-                Some(Ok(res)) => res,
-                Some(Err(err)) => {
+            let res = match self.pending_bi.poll_next(cx) {
+                Poll::Ready(Some(Ok(res))) => res,
+                Poll::Ready(Some(Err(err))) => {
                     // Ignore the error, the stream was probably reset early.
                     tracing::warn!("failed to decode bidirectional stream: {err:?}");
                     continue;
                 }
-                None => return Poll::Pending,
+                Poll::Ready(None) | Poll::Pending => return Poll::Pending,
             };
 
             if let Some((send, recv)) = res {
@@ -568,10 +709,7 @@ impl web_transport_trait::Session for Session {
     }
 
     fn protocol(&self) -> Option<&str> {
-        match self.h3.as_ref() {
-            None => std::str::from_utf8(self.conn.alpn()).ok(),
-            Some(h3) => h3.response.protocol.as_deref(),
-        }
+        Self::protocol(self)
     }
 
     fn stats(&self) -> impl web_transport_trait::Stats {

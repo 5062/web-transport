@@ -7,7 +7,7 @@ use std::{
 use bytes::Buf;
 use tokio::io::AsyncWrite;
 
-use crate::{ez, StreamError};
+use crate::{ez, waiters::Parked, StreamError};
 
 // "send" in ascii; if you see this then call finish().await or close(code)
 // hex: 0x73656E64, or 0x52E51B4DCE20 as an HTTP error code
@@ -20,11 +20,20 @@ const DROP_CODE: u64 = web_transport_proto::error_to_http3(0x73656E64);
 /// WebTransport uses u32 error codes and they're mapped in a reserved HTTP/3 error space.
 pub struct SendStream {
     inner: ez::SendStream,
+
+    // For the poll traits, which are handed a `Context` rather than a waiter. One cell
+    // covers both write methods: they are the same operation.
+    parked_write: Parked,
+    parked_closed: Parked,
 }
 
 impl SendStream {
     pub(super) fn new(inner: ez::SendStream) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            parked_write: Parked::default(),
+            parked_closed: Parked::default(),
+        }
     }
 
     /// Write some data to the stream, returning the size written.
@@ -54,7 +63,9 @@ impl SendStream {
 
     /// Set the priority of this stream.
     ///
-    /// Lower priority values are sent first. Defaults to 0.
+    /// Streams with a higher priority are sent first, but are not guaranteed to arrive first.
+    /// Defaults to 0. This matches the W3C WebTransport `sendOrder` convention and the other
+    /// `web-transport` backends.
     pub fn set_priority(&mut self, order: u8) {
         self.inner.set_priority(order)
     }
@@ -115,7 +126,7 @@ impl web_transport_trait::SendStream for SendStream {
     }
 
     fn set_priority(&mut self, order: u8) {
-        self.set_priority(order)
+        SendStream::set_priority(self, order)
     }
 
     fn reset(&mut self, code: u32) {
@@ -128,5 +139,87 @@ impl web_transport_trait::SendStream for SendStream {
 
     async fn closed(&mut self) -> Result<(), Self::Error> {
         self.closed().await
+    }
+}
+
+impl web_transport_trait::poll::SendStream for SendStream {
+    type Error = StreamError;
+
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
+        self.parked_write
+            .poll(cx, |waiter| self.inner.poll_write(waiter, buf))
+            .map_err(Into::into)
+    }
+
+    fn poll_write_buf<B: Buf>(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut B,
+    ) -> Poll<Result<usize, Self::Error>> {
+        // ez advances `buf` by exactly what it accepted, so this keeps the
+        // partial-write contract while skipping the default's extra copy.
+        self.parked_write
+            .poll(cx, |waiter| self.inner.poll_write_buf(waiter, buf))
+            .map_err(Into::into)
+    }
+
+    fn set_priority(&mut self, order: u8) {
+        SendStream::set_priority(self, order)
+    }
+
+    fn reset(&mut self, code: u32) {
+        self.reset(code)
+    }
+
+    fn finish(&mut self) -> Result<(), Self::Error> {
+        self.finish()
+    }
+
+    fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.parked_closed
+            .poll(cx, |waiter| self.inner.poll_closed(waiter))
+            .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn priority(stream: &SendStream) -> u8 {
+        stream
+            .inner
+            .priority()
+            .expect("priority is set on construction")
+    }
+
+    #[test]
+    fn untouched_stream_uses_the_default_priority() {
+        let stream = SendStream::new(ez::SendStream::new_test());
+        assert_eq!(priority(&stream), 0);
+    }
+
+    #[test]
+    fn async_trait_matches_the_inherent_api() {
+        let mut inherent = SendStream::new(ez::SendStream::new_test());
+        let mut via_trait = SendStream::new(ez::SendStream::new_test());
+
+        inherent.set_priority(200);
+        web_transport_trait::SendStream::set_priority(&mut via_trait, 200);
+
+        assert_eq!(priority(&via_trait), priority(&inherent));
+        assert_eq!(priority(&via_trait), 200);
+    }
+
+    #[test]
+    fn poll_trait_matches_the_inherent_api() {
+        let mut inherent = SendStream::new(ez::SendStream::new_test());
+        let mut via_trait = SendStream::new(ez::SendStream::new_test());
+
+        inherent.set_priority(100);
+        web_transport_trait::poll::SendStream::set_priority(&mut via_trait, 100);
+
+        assert_eq!(priority(&via_trait), priority(&inherent));
+        assert_eq!(priority(&via_trait), 100);
     }
 }

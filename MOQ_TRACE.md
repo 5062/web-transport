@@ -9,8 +9,10 @@ intended for upstream submission.
 
 ## Revision
 
-The branch `moq-trace/web-transport-quinn-v0.11.11` starts at `af182f9`, the
-release that ships `web-transport-quinn` 0.11.11.
+The branch `moq-trace/web-transport-quinn-0.12` is based on upstream `3e73d5e`,
+which ships `web-transport-quinn` 0.12.1 and `web-transport-trait` 0.4.0. It
+stops before `7dcaac7`, which widens stream priority to `i32`, because the
+consumers build against the published 0.4.0 trait, whose priority is a `u8`.
 
 ## What the instrumentation emits
 

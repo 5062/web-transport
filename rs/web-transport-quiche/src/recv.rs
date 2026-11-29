@@ -6,7 +6,7 @@ use std::{
 use bytes::{BufMut, Bytes};
 use tokio::io::{AsyncRead, ReadBuf};
 
-use crate::{ez, StreamError};
+use crate::{ez, waiters::Parked, StreamError};
 
 // "recv" in ascii; if you see this then read everything or close(code)
 // hex: 0x44454356, or 0x52E4EA9B7F80 as an HTTP error code
@@ -16,11 +16,20 @@ const DROP_CODE: u64 = web_transport_proto::error_to_http3(0x44454356);
 /// A stream that can be used to receive bytes.
 pub struct RecvStream {
     inner: ez::RecvStream,
+
+    // For the poll traits, which are handed a `Context` rather than a waiter. One cell
+    // covers both read methods: they are the same operation.
+    parked_read: Parked,
+    parked_closed: Parked,
 }
 
 impl RecvStream {
     pub(super) fn new(inner: ez::RecvStream) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            parked_read: Parked::default(),
+            parked_closed: Parked::default(),
+        }
     }
 
     /// Read some data into the buffer and return the amount read.
@@ -100,5 +109,40 @@ impl web_transport_trait::RecvStream for RecvStream {
 
     async fn closed(&mut self) -> Result<(), Self::Error> {
         self.closed().await
+    }
+}
+
+impl web_transport_trait::poll::RecvStream for RecvStream {
+    type Error = StreamError;
+
+    fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        dst: &mut [u8],
+    ) -> Poll<Result<Option<usize>, Self::Error>> {
+        self.parked_read
+            .poll(cx, |waiter| self.inner.poll_read(waiter, dst))
+            .map_err(Into::into)
+    }
+
+    fn poll_read_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        max: usize,
+    ) -> Poll<Result<Option<Bytes>, Self::Error>> {
+        // ez already owns the bytes, so this hands them over instead of copying.
+        self.parked_read
+            .poll(cx, |waiter| self.inner.poll_read_chunk(waiter, max))
+            .map_err(Into::into)
+    }
+
+    fn stop(&mut self, code: u32) {
+        self.stop(code);
+    }
+
+    fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.parked_closed
+            .poll(cx, |waiter| self.inner.poll_closed(waiter))
+            .map_err(Into::into)
     }
 }

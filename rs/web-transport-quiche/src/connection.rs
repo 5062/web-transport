@@ -1,15 +1,16 @@
-use crate::{ez, h3, ClientError, RecvStream, SendStream, SessionError};
+use crate::{ez, h3, waiters::Parked, ClientError, RecvStream, SendStream, SessionError};
 
 use bytes::{Bytes, BytesMut};
-use futures::{ready, stream::FuturesUnordered, Stream, StreamExt};
+use futures::{stream::FuturesUnordered, Stream, StreamExt};
+use kio::{Fan, Waiter};
 use web_transport_proto::{ConnectRequest, ConnectResponse, Frame, StreamUni, VarInt};
 
 use std::{
-    future::{poll_fn, Future},
+    future::Future,
     io::Cursor,
     pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
+    sync::{Arc, Mutex, OnceLock},
+    task::{ready, Context, Poll, Waker},
 };
 
 // "conn" in ascii; if you see this then close(code)
@@ -61,8 +62,75 @@ pub struct Connection {
     settings: Option<Arc<h3::Settings>>,
 
     // The request and response that were sent and received.
-    request: ConnectRequest,
-    response: ConnectResponse,
+    // Both are None for a raw QUIC session.
+    request: Option<ConnectRequest>,
+    response: Option<ConnectResponse>,
+
+    // The ALPN negotiated by the QUIC handshake, for raw QUIC sessions. Quiche only
+    // exposes it as an allocating `alpn()` call, so `protocol()` has nothing in the
+    // connection to borrow from and needs somewhere to keep the result.
+    //
+    // Resolved on first read rather than at construction: `raw()` accepts any
+    // connection, including one whose handshake has not completed and so has no ALPN
+    // yet. Only a successful read is latched, so an early call cannot pin `None` for
+    // the life of the session. Shared across clones.
+    //
+    // Unused by HTTP/3 sessions, which read the subprotocol out of the response.
+    alpn: Arc<OnceLock<String>>,
+
+    // Opening a stream is two steps — take the stream, then write the WebTransport
+    // header — so a `Pending` in the middle has to resume rather than start over.
+    //
+    // A plain state machine, not a retained future: `ez` exposes every step as a
+    // `poll_*`, so there is nothing to box. Per-clone, matching the poll trait's
+    // "clone the session for concurrency".
+    open_uni: OpenUni,
+    open_bi: OpenBi,
+
+    // Both `SessionAccept` and `ez` hold their waiters weakly, so the handle this clone
+    // registered with has to outlive the poll that made it: one cell per operation,
+    // per-clone, like the state above.
+    parked_accept_uni: Parked,
+    parked_accept_bi: Parked,
+    parked_open_uni: Parked,
+    parked_open_bi: Parked,
+    parked_recv_datagram: Parked,
+    parked_closed: Parked,
+}
+
+/// Where an in-progress `poll_open_uni` got to.
+#[derive(Default)]
+enum OpenUni {
+    #[default]
+    Idle,
+    /// Stream taken, header partially written.
+    Header { send: ez::SendStream, offset: usize },
+}
+
+/// Where an in-progress `poll_open_bi` got to.
+#[derive(Default)]
+enum OpenBi {
+    #[default]
+    Idle,
+    Header {
+        send: ez::SendStream,
+        recv: ez::RecvStream,
+        offset: usize,
+    },
+}
+
+impl Clone for OpenUni {
+    /// A clone starts idle; the operation in flight stays with the handle that
+    /// started it.
+    fn clone(&self) -> Self {
+        Self::Idle
+    }
+}
+
+impl Clone for OpenBi {
+    fn clone(&self) -> Self {
+        Self::Idle
+    }
 }
 
 impl Connection {
@@ -99,15 +167,24 @@ impl Connection {
             header_uni,
             header_bi,
             header_datagram,
-            request: connect.request.clone(),
-            response: connect.response.clone(),
+            request: Some(connect.request.clone()),
+            response: Some(connect.response.clone()),
+            alpn: Default::default(),
             settings: Some(Arc::new(settings)),
+            open_uni: OpenUni::Idle,
+            open_bi: OpenBi::Idle,
+            parked_accept_uni: Parked::default(),
+            parked_accept_bi: Parked::default(),
+            parked_open_uni: Parked::default(),
+            parked_open_bi: Parked::default(),
+            parked_recv_datagram: Parked::default(),
+            parked_closed: Parked::default(),
         };
+
+        tracing::debug!(url = %connect.request.url, "WebTransport connection established");
 
         // Run a background task to check if the connect stream is closed.
         tokio::spawn(this.clone().run_closed(connect));
-
-        tracing::debug!(url = %this.request().url, "WebTransport connection established");
 
         this
     }
@@ -167,7 +244,9 @@ impl Connection {
     /// Returns a [RecvStream] that can be used to read data from the stream.
     pub async fn accept_uni(&self) -> Result<RecvStream, SessionError> {
         if let Some(accept) = &self.accept {
-            poll_fn(|cx| accept.lock().unwrap().poll_accept_uni(cx)).await
+            // `kio::wait` owns the waiter, so dropping this future — a `timeout` that
+            // expires, say — also drops its registration in `SessionAccept`.
+            kio::wait(|waiter| poll_accept_uni_shared(accept, waiter)).await
         } else {
             self.conn
                 .accept_uni()
@@ -183,7 +262,7 @@ impl Connection {
     /// Returns a ([SendStream], [RecvStream]) pair for sending and receiving data.
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), SessionError> {
         if let Some(accept) = &self.accept {
-            poll_fn(|cx| accept.lock().unwrap().poll_accept_bi(cx)).await
+            kio::wait(|waiter| poll_accept_bi_shared(accept, waiter)).await
         } else {
             self.conn
                 .accept_bi()
@@ -227,12 +306,17 @@ impl Connection {
     /// peer over the connection.
     /// It waits for a datagram to become available and returns the received bytes.
     pub async fn read_datagram(&self) -> Result<Bytes, SessionError> {
-        let mut datagram = self
+        let datagram = self
             .conn
             .read_datagram()
             .await
             .map_err(SessionError::from)?;
 
+        self.strip_datagram_header(datagram)
+    }
+
+    /// Validate and remove the session ID a WebTransport datagram carries.
+    fn strip_datagram_header(&self, mut datagram: Bytes) -> Result<Bytes, SessionError> {
         let mut cursor = Cursor::new(&datagram);
 
         if let Some(session_id) = self.session_id {
@@ -244,9 +328,7 @@ impl Connection {
         }
 
         // Return the datagram without the session ID.
-        let datagram = datagram.split_off(cursor.position() as usize);
-
-        Ok(datagram)
+        Ok(datagram.split_off(cursor.position() as usize))
     }
 
     /// Sends an application datagram to the remote peer.
@@ -304,16 +386,17 @@ impl Connection {
         self.conn.closed().await.into()
     }
 
-    /// Create a new session from a raw QUIC connection and a URL.
+    /// Create a new session from a raw QUIC connection.
     ///
-    /// This is used to pretend like a QUIC connection is a WebTransport session.
-    /// It's a hack, but it makes it much easier to support WebTransport and raw QUIC simultaneously.
-    pub fn raw(
-        conn: ez::Connection,
-        request: impl Into<ConnectRequest>,
-        response: impl Into<ConnectResponse>,
-    ) -> Self {
+    /// This is used to pretend like a QUIC connection is a WebTransport session,
+    /// making it easier to support WebTransport and raw QUIC simultaneously.
+    ///
+    /// There is no HTTP/3 exchange, so [`Self::request`] and [`Self::response`] both
+    /// return `None`. [`Self::protocol`] reports the ALPN negotiated by the QUIC
+    /// handshake, read from `conn` on demand.
+    pub fn raw(conn: ez::Connection) -> Self {
         let drop = Arc::new(ConnectionDrop { conn: conn.clone() });
+
         Self {
             conn,
             drop,
@@ -323,17 +406,51 @@ impl Connection {
             header_datagram: Default::default(),
             accept: None,
             settings: None,
-            request: request.into(),
-            response: response.into(),
+            request: None,
+            response: None,
+            alpn: Default::default(),
+            open_uni: OpenUni::Idle,
+            open_bi: OpenBi::Idle,
+            parked_accept_uni: Parked::default(),
+            parked_accept_bi: Parked::default(),
+            parked_open_uni: Parked::default(),
+            parked_open_bi: Parked::default(),
+            parked_recv_datagram: Parked::default(),
+            parked_closed: Parked::default(),
         }
     }
 
-    pub fn request(&self) -> &ConnectRequest {
-        &self.request
+    /// Returns the [`ConnectRequest`] if this session was established over HTTP/3,
+    /// or `None` for a raw QUIC session.
+    pub fn request(&self) -> Option<&ConnectRequest> {
+        self.request.as_ref()
     }
 
-    pub fn response(&self) -> &ConnectResponse {
-        &self.response
+    /// Returns the [`ConnectResponse`] if this session was established over HTTP/3,
+    /// or `None` for a raw QUIC session.
+    pub fn response(&self) -> Option<&ConnectResponse> {
+        self.response.as_ref()
+    }
+
+    /// Returns the application protocol negotiated for this session.
+    ///
+    /// For an HTTP/3 session this is the subprotocol the server selected via
+    /// `WT-Available-Protocols`; for a raw QUIC session it is the negotiated ALPN.
+    /// `None` if neither was negotiated, the ALPN is not valid UTF-8, or the raw
+    /// connection is still handshaking.
+    pub fn protocol(&self) -> Option<&str> {
+        if let Some(response) = &self.response {
+            return response.protocol.as_deref();
+        }
+
+        if let Some(alpn) = self.alpn.get() {
+            return Some(alpn);
+        }
+
+        // Latch only a successful read, so a call made while the connection is still
+        // handshaking cannot pin `None` for the life of the session.
+        let alpn = String::from_utf8(self.conn.alpn()?).ok()?;
+        Some(self.alpn.get_or_init(|| alpn))
     }
 
     /// Returns the most recent connection statistics snapshot.
@@ -410,7 +527,7 @@ impl web_transport_trait::Session for Connection {
     }
 
     fn protocol(&self) -> Option<&str> {
-        self.response().protocol.as_deref()
+        Self::protocol(self)
     }
 
     fn close(&self, code: u32, reason: &str) {
@@ -424,6 +541,67 @@ impl web_transport_trait::Session for Connection {
     fn stats(&self) -> impl web_transport_trait::Stats {
         self.conn.stats()
     }
+}
+
+// Poll the shared accept state, then wake the *other* accepters once the lock is
+// released.
+//
+// `SessionAccept` does not wake them itself: a waker is free to resume its task
+// inline, and the first thing a resumed accepter does is take this same lock. An
+// arrival or a failure is exactly what the others are parked waiting to retry
+// after, so `Ready` is the signal.
+fn poll_accept_uni_shared(
+    accept: &Mutex<SessionAccept>,
+    waiter: &Waiter,
+) -> Poll<Result<RecvStream, SessionError>> {
+    let (result, waiters, hold) = {
+        let mut accept = accept.lock().unwrap();
+        let waiters = accept.uni_waiters.clone();
+
+        // The poll below drives the shared accept futures with this list's waker, and one
+        // of them may wake it inline. `Fan` holds those back while this guard is alive.
+        let hold = waiters.hold();
+        let result = accept.poll_accept_uni(waiter);
+
+        (result, waiters, hold)
+    };
+
+    // Dropped after the accept lock, never before: that is where a held-back wake is
+    // delivered, and delivering it under the lock is the hazard the hold exists for.
+    drop(hold);
+
+    if result.is_ready() {
+        waiters.wake();
+    }
+
+    result
+}
+
+fn poll_accept_bi_shared(
+    accept: &Mutex<SessionAccept>,
+    waiter: &Waiter,
+) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
+    let (result, waiters, hold) = {
+        let mut accept = accept.lock().unwrap();
+        let waiters = accept.bi_waiters.clone();
+
+        // The poll below drives the shared accept futures with this list's waker, and one
+        // of them may wake it inline. `Fan` holds those back while this guard is alive.
+        let hold = waiters.hold();
+        let result = accept.poll_accept_bi(waiter);
+
+        (result, waiters, hold)
+    };
+
+    // Dropped after the accept lock, never before: that is where a held-back wake is
+    // delivered, and delivering it under the lock is the hazard the hold exists for.
+    drop(hold);
+
+    if result.is_ready() {
+        waiters.wake();
+    }
+
+    result
 }
 
 // Type aliases just so clippy doesn't complain about the complexity.
@@ -449,6 +627,20 @@ pub struct SessionAccept {
     // Keep track of work being done to read/write the WebTransport stream header.
     pending_uni: FuturesUnordered<Pin<Box<PendingUni>>>,
     pending_bi: FuturesUnordered<Pin<Box<PendingBi>>>,
+
+    // Waiters from concurrent callers of accept_bi / accept_uni.
+    // Every clone of the session polls this one struct, so an arrival has to be fanned
+    // out: each caller registers here and all of them are woken when a stream lands —
+    // by the caller that saw it, once it has released the lock on this struct.
+    bi_waiters: Fan,
+    uni_waiters: Fan,
+
+    // `Waker::from(waiters.clone())`, cached so `ez` is polled with the same waker every
+    // time. That waker outlives every caller, so an accepter that drops its future
+    // cannot take the wakeup path with it, and `ez` holds one registration rather than
+    // one per caller.
+    bi_waker: Waker,
+    uni_waker: Waker,
 }
 
 impl SessionAccept {
@@ -462,6 +654,11 @@ impl SessionAccept {
             Some((conn.accept_bi().await, conn))
         }));
 
+        let bi_waiters = Fan::new();
+        let uni_waiters = Fan::new();
+        let bi_waker = bi_waiters.waker();
+        let uni_waker = uni_waiters.waker();
+
         Self {
             session_id,
 
@@ -473,21 +670,47 @@ impl SessionAccept {
 
             pending_uni: FuturesUnordered::new(),
             pending_bi: FuturesUnordered::new(),
+
+            bi_waiters,
+            uni_waiters,
+            bi_waker,
+            uni_waker,
         }
     }
 
-    // This is poll-based because we accept and decode streams in parallel.
-    // In async land I would use tokio::JoinSet, but that requires a runtime.
-    // It's better to use FuturesUnordered instead because it's agnostic.
-    pub fn poll_accept_uni(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<RecvStream, SessionError>> {
+    /// Poll for the next unidirectional WebTransport stream.
+    ///
+    /// `waiter` is parked until a stream arrives, the accept fails, or the caller drops
+    /// it. The registration is weak and owned by the caller: keep the [`Waiter`] alive
+    /// until it is woken, or it will be reclaimed and nothing will wake you. Drive this
+    /// with [`kio::wait`], which holds the waiter inside the future it builds.
+    ///
+    /// A `Ready` here means every *other* parked accepter should be woken so it can
+    /// retry. This does not do that itself — see `poll_accept_uni_shared`, which wakes
+    /// them once the lock on this struct is released.
+    //
+    // Poll-based because we accept and decode streams in parallel. In async land this
+    // would be a `tokio::JoinSet`, but that needs a runtime; `FuturesUnordered` is
+    // runtime-agnostic.
+    pub fn poll_accept_uni(&mut self, waiter: &Waiter) -> Poll<Result<RecvStream, SessionError>> {
+        // Register before polling, not on the way out: the shared waker can fire from
+        // the `ez` driver at any point below, and a wake that lands before the caller
+        // is on the list would be lost.
+        self.uni_waiters.register(waiter);
+
+        let waker = self.uni_waker.clone();
+        let cx = &mut Context::from_waker(&waker);
+
         loop {
             // Accept any new streams.
             if let Poll::Ready(Some(res)) = self.accept_uni.poll_next_unpin(cx) {
                 // Start decoding the header and add the future to the list of pending streams.
-                let recv = res?;
+                let recv = match res {
+                    Ok(recv) => recv,
+                    Err(e) => {
+                        return Poll::Ready(Err(e.into()));
+                    }
+                };
                 let pending = Self::decode_uni(recv, self.session_id);
                 self.pending_uni.push(Box::pin(pending));
 
@@ -495,14 +718,14 @@ impl SessionAccept {
             }
 
             // Poll the list of pending streams.
-            let (typ, recv) = match ready!(self.pending_uni.poll_next_unpin(cx)) {
-                Some(Ok(res)) => res,
-                Some(Err(err)) => {
+            let (typ, recv) = match self.pending_uni.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(res))) => res,
+                Poll::Ready(Some(Err(err))) => {
                     // Ignore the error, the stream was probably reset early.
                     tracing::warn!(?err, "failed to decode unidirectional stream");
                     continue;
                 }
-                None => return Poll::Pending,
+                Poll::Ready(None) | Poll::Pending => return Poll::Pending,
             };
 
             // Decide if we keep looping based on the type.
@@ -550,15 +773,31 @@ impl SessionAccept {
         Ok((typ, recv))
     }
 
+    /// Poll for the next bidirectional WebTransport stream.
+    ///
+    /// The same contract as [`poll_accept_uni`](Self::poll_accept_uni): the `waiter`
+    /// registration is weak and owned by the caller, and a `Ready` is what the other
+    /// parked accepters need to be woken for.
     pub fn poll_accept_bi(
         &mut self,
-        cx: &mut Context<'_>,
+        waiter: &Waiter,
     ) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
+        // Register before polling; see `poll_accept_uni`.
+        self.bi_waiters.register(waiter);
+
+        let waker = self.bi_waker.clone();
+        let cx = &mut Context::from_waker(&waker);
+
         loop {
             // Accept any new streams.
             if let Poll::Ready(Some(res)) = self.accept_bi.poll_next_unpin(cx) {
                 // Start decoding the header and add the future to the list of pending streams.
-                let (send, recv) = res?;
+                let (send, recv) = match res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        return Poll::Ready(Err(e.into()));
+                    }
+                };
                 let pending = Self::decode_bi(send, recv, self.session_id);
                 self.pending_bi.push(Box::pin(pending));
 
@@ -566,14 +805,14 @@ impl SessionAccept {
             }
 
             // Poll the list of pending streams.
-            let res = match ready!(self.pending_bi.poll_next_unpin(cx)) {
-                Some(Ok(res)) => res,
-                Some(Err(err)) => {
+            let res = match self.pending_bi.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(res))) => res,
+                Poll::Ready(Some(Err(err))) => {
                     // Ignore the error, the stream was probably reset early.
                     tracing::warn!(?err, "failed to decode bidirectional stream");
                     continue;
                 }
-                None => return Poll::Pending,
+                Poll::Ready(None) | Poll::Pending => return Poll::Pending,
             };
 
             if let Some((send, recv)) = res {
@@ -610,5 +849,148 @@ impl SessionAccept {
         }
 
         Ok(Some((send, recv)))
+    }
+}
+
+impl web_transport_trait::poll::Session for Connection {
+    type SendStream = SendStream;
+    type RecvStream = RecvStream;
+    type Error = SessionError;
+
+    fn poll_accept_uni(&mut self, cx: &mut Context<'_>) -> Poll<Result<RecvStream, SessionError>> {
+        match self.accept.clone() {
+            // `SessionAccept` decodes stream headers, so it keeps its own state and
+            // waiter list; forward to it, holding on to our registration.
+            Some(accept) => self
+                .parked_accept_uni
+                .poll(cx, |waiter| poll_accept_uni_shared(&accept, waiter)),
+            None => self.parked_accept_uni.poll(cx, |waiter| {
+                let recv = ready!(self.conn.poll_accept_uni(waiter))?;
+                Poll::Ready(Ok(RecvStream::new(recv)))
+            }),
+        }
+    }
+
+    fn poll_accept_bi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
+        match self.accept.clone() {
+            Some(accept) => self
+                .parked_accept_bi
+                .poll(cx, |waiter| poll_accept_bi_shared(&accept, waiter)),
+            None => self.parked_accept_bi.poll(cx, |waiter| {
+                let (send, recv) = ready!(self.conn.poll_accept_bi(waiter))?;
+                Poll::Ready(Ok((SendStream::new(send), RecvStream::new(recv))))
+            }),
+        }
+    }
+
+    fn poll_open_uni(&mut self, cx: &mut Context<'_>) -> Poll<Result<SendStream, SessionError>> {
+        // One waiter for the whole operation: it can be registered with the connection
+        // now and the stream later, and both registrations die together.
+        self.parked_open_uni.poll(cx, |waiter| loop {
+            match &mut self.open_uni {
+                OpenUni::Idle => {
+                    let send = ready!(self.conn.poll_open_uni(waiter))?;
+                    self.open_uni = OpenUni::Header { send, offset: 0 };
+                }
+                OpenUni::Header { send, offset } => {
+                    while *offset < self.header_uni.len() {
+                        let size = ready!(send.poll_write(waiter, &self.header_uni[*offset..]))
+                            .map_err(SessionError::Header)?;
+                        *offset += size;
+                    }
+
+                    // Header written: hand the stream over and go idle.
+                    let OpenUni::Header { send, .. } =
+                        std::mem::replace(&mut self.open_uni, OpenUni::Idle)
+                    else {
+                        unreachable!("checked above");
+                    };
+
+                    return Poll::Ready(Ok(SendStream::new(send)));
+                }
+            }
+        })
+    }
+
+    fn poll_open_bi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(SendStream, RecvStream), SessionError>> {
+        self.parked_open_bi.poll(cx, |waiter| loop {
+            match &mut self.open_bi {
+                OpenBi::Idle => {
+                    let (send, recv) = ready!(self.conn.poll_open_bi(waiter))?;
+                    self.open_bi = OpenBi::Header {
+                        send,
+                        recv,
+                        offset: 0,
+                    };
+                }
+                OpenBi::Header { send, offset, .. } => {
+                    while *offset < self.header_bi.len() {
+                        let size = ready!(send.poll_write(waiter, &self.header_bi[*offset..]))
+                            .map_err(SessionError::Header)?;
+                        *offset += size;
+                    }
+
+                    let OpenBi::Header { send, recv, .. } =
+                        std::mem::replace(&mut self.open_bi, OpenBi::Idle)
+                    else {
+                        unreachable!("checked above");
+                    };
+
+                    return Poll::Ready(Ok((SendStream::new(send), RecvStream::new(recv))));
+                }
+            }
+        })
+    }
+
+    fn poll_send_datagram(
+        &mut self,
+        _cx: &mut Context<'_>,
+        payload: &[u8],
+    ) -> Poll<Result<(), SessionError>> {
+        // `ez` queues outbound datagrams into a bounded channel and drops on full,
+        // which is the unreliable contract — there is no capacity to wait for, so
+        // this never parks.
+        let mut buf = BytesMut::with_capacity(self.header_datagram.len() + payload.len());
+        buf.extend_from_slice(&self.header_datagram);
+        buf.extend_from_slice(payload);
+
+        Poll::Ready(self.conn.send_datagram(buf.into()).map_err(Into::into))
+    }
+
+    fn poll_recv_datagram(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, SessionError>> {
+        let datagram = ready!(self
+            .parked_recv_datagram
+            .poll(cx, |waiter| self.conn.poll_read_datagram(waiter)))?;
+
+        Poll::Ready(self.strip_datagram_header(datagram))
+    }
+
+    fn max_datagram_size(&self) -> usize {
+        Self::max_datagram_size(self)
+    }
+
+    fn protocol(&self) -> Option<&str> {
+        Self::protocol(self)
+    }
+
+    fn close(&mut self, code: u32, reason: &str) {
+        Self::close(self, code, reason);
+    }
+
+    fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<SessionError> {
+        self.parked_closed
+            .poll(cx, |waiter| self.conn.poll_closed(waiter))
+            .map(Into::into)
+    }
+
+    #[allow(refining_impl_trait)]
+    fn stats(&self) -> ez::ConnectionStats {
+        Self::stats(self)
     }
 }

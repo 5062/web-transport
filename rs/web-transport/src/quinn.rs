@@ -110,6 +110,7 @@ impl Server {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Session {
     inner: quinn::Session,
+    raw_url: Option<Url>,
 }
 
 impl Session {
@@ -180,21 +181,36 @@ impl Session {
         self.inner.closed().await.into()
     }
 
-    /// Return the URL used to create the session.
-    pub fn url(&self) -> &Url {
-        &self.inner.request().url
+    /// Retain the address a native client dialed for its protocol setup.
+    pub fn with_raw_url(mut self, url: Url) -> Self {
+        self.raw_url = Some(url);
+        self
+    }
+
+    /// Return the CONNECT URL or the address provided for a raw QUIC dial.
+    pub fn url(&self) -> Option<&Url> {
+        self.inner
+            .request()
+            .map(|request| &request.url)
+            .or(self.raw_url.as_ref())
     }
 
     /// Return the application protocol used to create the session.
+    ///
+    /// For a WebTransport session this is the negotiated subprotocol; for a raw QUIC
+    /// session it is the negotiated ALPN.
     pub fn protocol(&self) -> Option<&str> {
-        self.inner.response().protocol.as_deref()
+        self.inner.protocol()
     }
 }
 
 /// Convert a `web_transport_quinn::Session` into a `web_transport::Session`.
 impl From<quinn::Session> for Session {
     fn from(session: quinn::Session) -> Self {
-        Session { inner: session }
+        Session {
+            inner: session,
+            raw_url: None,
+        }
     }
 }
 
@@ -233,7 +249,7 @@ impl SendStream {
 
     /// Set the stream's priority.
     ///
-    /// Streams with lower values will be sent first, but are not guaranteed to arrive first.
+    /// Streams with higher values will be sent first, but are not guaranteed to arrive first.
     pub fn set_priority(&mut self, order: i32) {
         self.inner.set_priority(order).ok();
     }
@@ -255,12 +271,11 @@ impl SendStream {
 
     /// Block until the stream is closed by either side.
     ///
-    /// This returns a (potentially truncated) u8 because that's what the WASM implementation returns.
     // TODO this should be &self but requires modifying quinn.
-    pub async fn closed(&mut self) -> Result<Option<u8>, Error> {
+    pub async fn closed(&mut self) -> Result<Option<u32>, Error> {
         match self.inner.stopped().await {
             Ok(None) => Ok(None),
-            Ok(Some(code)) => Ok(Some(code as u8)),
+            Ok(Some(code)) => Ok(Some(code)),
             Err(e) => Err(Error::Session(e)),
         }
     }
@@ -319,14 +334,10 @@ impl RecvStream {
     }
 
     /// Block until the stream has been closed and return the error code, if any.
-    ///
-    /// This returns a (potentially truncated) u8 because that's what the WASM implementation returns.
-    /// web-transport-quinn returns a u32 because that's what the specification says.
-    // TODO Validate the correct behavior.
-    pub async fn closed(&mut self) -> Result<Option<u8>, Error> {
+    pub async fn closed(&mut self) -> Result<Option<u32>, Error> {
         match self.inner.received_reset().await {
             Ok(None) => Ok(None),
-            Ok(Some(code)) => Ok(Some(code as u8)),
+            Ok(Some(code)) => Ok(Some(code)),
             Err(e) => Err(Error::Session(e)),
         }
     }

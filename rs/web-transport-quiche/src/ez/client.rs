@@ -234,18 +234,12 @@ impl ClientBuilder {
 
         let params = tokio_quiche::ConnectionParams::new_client(self.settings, tls_cert, hooks);
 
-        let accept_bi = flume::unbounded();
-        let accept_uni = flume::unbounded();
-        let dgram_in = flume::bounded(DGRAM_CHANNEL_CAPACITY);
         let dgram_out = flume::bounded(DGRAM_CHANNEL_CAPACITY);
         let dgram_max = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let driver = Lock::new(DriverState::new(false));
         let app = Driver::new(
             driver.clone(),
-            accept_bi.0,
-            accept_uni.0,
-            dgram_in.0,
             dgram_out.1,
             dgram_max.clone(),
             self.keep_alive,
@@ -255,15 +249,7 @@ impl ClientBuilder {
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
 
-        let conn = Connection::new(
-            conn,
-            driver.clone(),
-            accept_bi.1,
-            accept_uni.1,
-            dgram_in.1,
-            dgram_out.0,
-            dgram_max,
-        );
+        let conn = Connection::new(conn, driver.clone(), dgram_out.0, dgram_max);
         Ok(Connecting {
             connection: conn,
             driver,
@@ -286,9 +272,7 @@ impl Connecting {
     /// Returns the connection once the handshake is complete, or an error if the connection
     /// is closed before the handshake finishes.
     pub async fn established(self) -> Result<Connection, ConnectionError> {
-        use std::future::poll_fn;
-
-        poll_fn(|cx| self.driver.lock().poll_handshake(cx.waker())).await?;
+        kio::wait(|waiter| self.driver.lock().poll_handshake(waiter)).await?;
 
         Ok(self.connection)
     }
