@@ -1030,97 +1030,6 @@ impl web_transport_trait::Stats for SessionStats {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use rustls::pki_types::PrivateKeyDer;
-    use url::Url;
-    use web_transport_trait::{RecvStream as _, SendStream as _};
-
-    use super::*;
-    use crate::{ClientBuilder, ServerBuilder};
-
-    async fn connected_sessions() -> (Session, Session, ConnectRequest) {
-        let certified = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
-        let certificate = certified.cert.der().clone();
-        let key = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
-        let mut server = ServerBuilder::new()
-            .with_addr("127.0.0.1:0".parse().unwrap())
-            .with_certificate(vec![certificate.clone()], key)
-            .unwrap();
-        let address = server.local_addr().unwrap();
-        let client = ClientBuilder::new()
-            .with_server_certificates(vec![certificate])
-            .unwrap();
-        let request = ConnectRequest::new(
-            Url::parse(&format!("https://localhost:{}", address.port())).unwrap(),
-        );
-
-        let server_session = async move { server.accept().await.unwrap().ok().await.unwrap() };
-        let client_session = client.connect(request.clone());
-        let (server_session, client_session) = tokio::join!(server_session, client_session);
-
-        (client_session.unwrap(), server_session, request)
-    }
-
-    #[tokio::test]
-    async fn transport_identity_matches_quinn_raw_streams() {
-        let (client, server, _) = connected_sessions().await;
-
-        let connection_id = web_transport_trait::Session::connection_id(&client);
-        assert_eq!(
-            connection_id.map(|id| id.into_inner()),
-            Some(client.conn.quic_trace_connection_id())
-        );
-
-        let raw_client = Session::raw(client.conn.clone());
-        let raw_server = Session::raw(server.conn.clone());
-        let (mut client_send, client_recv) = raw_client.open_bi().await.unwrap();
-        client_send.write_all(&[1]).await.unwrap();
-        let (server_send, server_recv) = raw_server.accept_bi().await.unwrap();
-
-        let client_send_id = client_send.stream_id().unwrap();
-        let client_recv_id = client_recv.stream_id().unwrap();
-        let server_send_id = server_send.stream_id().unwrap();
-        let server_recv_id = server_recv.stream_id().unwrap();
-        assert_eq!(client_send_id.id(), u64::from(client_send.quic_id()));
-        assert_eq!(server_recv_id.id(), u64::from(server_recv.quic_id()));
-        assert_eq!(client_send_id, client_recv_id);
-        assert_eq!(client_send_id, server_send_id);
-        assert_eq!(client_send_id, server_recv_id);
-        assert_eq!(client_send_id.offset(), 0);
-    }
-
-    #[tokio::test]
-    async fn stream_prefix_identity_uses_transport_offsets() {
-        let (client, server, _request) = connected_sessions().await;
-
-        let expected_uni_offset = client.header_uni.len() as u64;
-        let mut client_uni = client.open_uni().await.unwrap();
-        client_uni.write_all(&[1]).await.unwrap();
-        let server_uni = server.accept_uni().await.unwrap();
-        let client_uni_id = client_uni.stream_id().unwrap();
-        let server_uni_id = server_uni.stream_id().unwrap();
-        assert_eq!(client_uni_id.id(), server_uni_id.id());
-        assert_eq!(client_uni_id.offset(), expected_uni_offset);
-        assert_eq!(server_uni_id.offset(), expected_uni_offset);
-
-        let expected_bi_offset = client.header_bi.len() as u64;
-        let (mut client_send, client_recv) = client.open_bi().await.unwrap();
-        client_send.write_all(&[1]).await.unwrap();
-        let (server_send, server_recv) = server.accept_bi().await.unwrap();
-        let client_send_id = client_send.stream_id().unwrap();
-        let client_recv_id = client_recv.stream_id().unwrap();
-        let server_send_id = server_send.stream_id().unwrap();
-        let server_recv_id = server_recv.stream_id().unwrap();
-        assert_eq!(client_send_id.id(), server_recv_id.id());
-        assert_eq!(client_send_id.offset(), expected_bi_offset);
-        assert_eq!(server_recv_id.offset(), expected_bi_offset);
-        assert_eq!(client_recv_id.id(), server_send_id.id());
-        assert_eq!(client_recv_id.offset(), 0);
-        assert_eq!(server_send_id.offset(), 0);
-    }
-}
-
 impl web_transport_trait::Session for Session {
     type SendStream = SendStream;
     type RecvStream = RecvStream;
@@ -1409,5 +1318,96 @@ impl web_transport_trait::poll::Session for Session {
     #[allow(refining_impl_trait)]
     fn stats(&self) -> SessionStats {
         Self::stats(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::pki_types::PrivateKeyDer;
+    use url::Url;
+    use web_transport_trait::{RecvStream as _, SendStream as _};
+
+    use super::*;
+    use crate::{ClientBuilder, ServerBuilder};
+
+    async fn connected_sessions() -> (Session, Session, ConnectRequest) {
+        let certified = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+        let certificate = certified.cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+        let mut server = ServerBuilder::new()
+            .with_addr("127.0.0.1:0".parse().unwrap())
+            .with_certificate(vec![certificate.clone()], key)
+            .unwrap();
+        let address = server.local_addr().unwrap();
+        let client = ClientBuilder::new()
+            .with_server_certificates(vec![certificate])
+            .unwrap();
+        let request = ConnectRequest::new(
+            Url::parse(&format!("https://localhost:{}", address.port())).unwrap(),
+        );
+
+        let server_session = async move { server.accept().await.unwrap().ok().await.unwrap() };
+        let client_session = client.connect(request.clone());
+        let (server_session, client_session) = tokio::join!(server_session, client_session);
+
+        (client_session.unwrap(), server_session, request)
+    }
+
+    #[tokio::test]
+    async fn transport_identity_matches_quinn_raw_streams() {
+        let (client, server, _) = connected_sessions().await;
+
+        let connection_id = web_transport_trait::Session::connection_id(&client);
+        assert_eq!(
+            connection_id.map(|id| id.into_inner()),
+            Some(client.conn.quic_trace_connection_id())
+        );
+
+        let raw_client = Session::raw(client.conn.clone());
+        let raw_server = Session::raw(server.conn.clone());
+        let (mut client_send, client_recv) = raw_client.open_bi().await.unwrap();
+        client_send.write_all(&[1]).await.unwrap();
+        let (server_send, server_recv) = raw_server.accept_bi().await.unwrap();
+
+        let client_send_id = client_send.stream_id().unwrap();
+        let client_recv_id = client_recv.stream_id().unwrap();
+        let server_send_id = server_send.stream_id().unwrap();
+        let server_recv_id = server_recv.stream_id().unwrap();
+        assert_eq!(client_send_id.id(), u64::from(client_send.quic_id()));
+        assert_eq!(server_recv_id.id(), u64::from(server_recv.quic_id()));
+        assert_eq!(client_send_id, client_recv_id);
+        assert_eq!(client_send_id, server_send_id);
+        assert_eq!(client_send_id, server_recv_id);
+        assert_eq!(client_send_id.offset(), 0);
+    }
+
+    #[tokio::test]
+    async fn stream_prefix_identity_uses_transport_offsets() {
+        let (client, server, _request) = connected_sessions().await;
+
+        let expected_uni_offset = client.header_uni.len() as u64;
+        let mut client_uni = client.open_uni().await.unwrap();
+        client_uni.write_all(&[1]).await.unwrap();
+        let server_uni = server.accept_uni().await.unwrap();
+        let client_uni_id = client_uni.stream_id().unwrap();
+        let server_uni_id = server_uni.stream_id().unwrap();
+        assert_eq!(client_uni_id.id(), server_uni_id.id());
+        assert_eq!(client_uni_id.offset(), expected_uni_offset);
+        assert_eq!(server_uni_id.offset(), expected_uni_offset);
+
+        let expected_bi_offset = client.header_bi.len() as u64;
+        let (mut client_send, client_recv) = client.open_bi().await.unwrap();
+        client_send.write_all(&[1]).await.unwrap();
+        let (server_send, server_recv) = server.accept_bi().await.unwrap();
+        let client_send_id = client_send.stream_id().unwrap();
+        let client_recv_id = client_recv.stream_id().unwrap();
+        let server_send_id = server_send.stream_id().unwrap();
+        let server_recv_id = server_recv.stream_id().unwrap();
+        assert_eq!(client_send_id.id(), server_recv_id.id());
+        assert_eq!(client_send_id.offset(), expected_bi_offset);
+        assert_eq!(server_recv_id.offset(), expected_bi_offset);
+        assert_eq!(client_recv_id.id(), server_send_id.id());
+        assert_eq!(client_recv_id.offset(), 0);
+        assert_eq!(server_send_id.offset(), 0);
     }
 }
