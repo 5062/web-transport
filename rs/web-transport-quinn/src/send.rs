@@ -104,6 +104,14 @@ impl SendStream {
             .map_err(|e| self.map_error(e))
     }
 
+    /// Write chunks of data to the stream and send them from the calling thread without
+    /// waiting. See [`quinn::SendStream::write_chunks_now`].
+    pub fn write_chunks_now(&mut self, bufs: &mut [Bytes]) -> Result<quinn::Written, WriteError> {
+        self.stream
+            .write_chunks_now(bufs)
+            .map_err(|e| self.map_error(e))
+    }
+
     /// Write all of the chunks of data to the stream. See [`quinn::SendStream::write_all_chunks`].
     pub async fn write_all_chunks(&mut self, bufs: &mut [Bytes]) -> Result<(), WriteError> {
         self.stream
@@ -196,6 +204,10 @@ impl web_transport_trait::SendStream for SendStream {
         // Sound to keep zero-copy here: the caller hands over ownership, so there is
         // no buffer position to get out of sync with a cancelled write.
         self.write_chunk(chunk).await
+    }
+
+    fn write_chunks_now(&mut self, chunks: &mut [Bytes]) -> Option<Result<usize, Self::Error>> {
+        Some(Self::write_chunks_now(self, chunks).map(|written| written.bytes))
     }
 
     async fn closed(&mut self) -> Result<(), Self::Error> {

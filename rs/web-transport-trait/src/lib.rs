@@ -241,6 +241,18 @@ pub trait SendStream: MaybeSend {
         }
     }
 
+    /// Write as much of `chunks` as the stream takes without waiting and send it from the
+    /// calling thread, so a thread outside the async runtime can fan one payload out to many
+    /// streams.
+    ///
+    /// Consumes `chunks` from the front by the bytes written and returns that count, 0 when
+    /// flow control blocks the stream. Returns `None`, writing nothing, when the transport
+    /// cannot send without its runtime; use [`write_chunk`](Self::write_chunk) then.
+    fn write_chunks_now(&mut self, chunks: &mut [Bytes]) -> Option<Result<usize, Self::Error>> {
+        let _ = chunks;
+        None
+    }
+
     /// A helper to write all the data in the buffer.
     fn write_all(
         &mut self,
