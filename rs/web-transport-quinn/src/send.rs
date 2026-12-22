@@ -206,6 +206,10 @@ impl web_transport_trait::SendStream for SendStream {
         self.write_chunk(chunk).await
     }
 
+    async fn write_chunks(&mut self, chunks: &mut [Bytes]) -> Result<(), Self::Error> {
+        self.write_all_chunks(chunks).await
+    }
+
     fn write_chunks_now(&mut self, chunks: &mut [Bytes]) -> Option<Result<usize, Self::Error>> {
         Some(Self::write_chunks_now(self, chunks).map(|written| written.bytes))
     }

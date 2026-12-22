@@ -241,6 +241,20 @@ pub trait SendStream: MaybeSend {
         }
     }
 
+    /// Write all of `chunks` to the stream, taking them. A transport that can take them in one
+    /// call overrides this, so a header and its payload cost one write.
+    fn write_chunks(
+        &mut self,
+        chunks: &mut [Bytes],
+    ) -> impl Future<Output = Result<(), Self::Error>> + MaybeSend {
+        async move {
+            for chunk in chunks.iter_mut().filter(|chunk| !chunk.is_empty()) {
+                self.write_chunk(std::mem::take(chunk)).await?;
+            }
+            Ok(())
+        }
+    }
+
     /// Write as much of `chunks` as the stream takes without waiting and send it from the
     /// calling thread, so a thread outside the async runtime can fan one payload out to many
     /// streams.
